@@ -1,17 +1,17 @@
 /**
  * @id bilibili
  * @name 哔哩哔哩
- * @version 2026.12.20.7
+ * @version 2026.12.20.8
  * @description 哔哩哔哩 | B站在线源 | 纯 JavaScript 插件「统一协议 v1」| Windows / Android 共用同一份脚本
  * @author ciaotanjiajun
- * @capabilities search,track,stream,lyric,recommend,recommend.public,artist,chart,user,wiki,auth,auth.qr,auth.cookie
+ * @capabilities search,track,stream,mv,lyric,recommend,recommend.public,artist,chart,user,wiki,auth,auth.qr,auth.cookie
  * @updateUrl https://github.com/ciaotanjiajun/Music-Plugin-Bilibili/releases/latest/download/bilibili.js
  */
 
 // 插件版本号单一来源：头部的 @version 与 handshake 返回值都从 PLUGIN_VERSION 取。
 // 口径与主程序一致：正式版 YYYY.MM.DD（只有日期，发普通 GitHub Release）；
 // 测试/debug 版 YYYY.MM.DD.N（日期后加 .N，发 Pre-release）。
-const PLUGIN_VERSION = '2026.12.20.7';
+const PLUGIN_VERSION = '2026.12.20.8';
 
 const API_HOST = 'https://api.bilibili.com';
 const PASSPORT_HOST = 'https://passport.bilibili.com';
@@ -37,11 +37,8 @@ const WBI_INDEX = [
 ];
 const WBI_TTL_MS = 8 * 60 * 60 * 1000;
 const SEARCH_PAGE_MAX = 50;
-// 音乐榜封面：仓库自绘 1024×1024 扁平图标（assets/rank_cover.jpg：B 站粉 #FB7299 单一纯色底 +
-// 白色双八分音符，无渐变、无立体阴影），由 workflow 发布到固定 tag `bilibili-cover` 的 Pre-release 资产。
-// pre-release 不影响 Latest；tag 不是 `bilibili-v<版本>` 也不会被宿主当成插件更新。
-// 旧图 icon_rank.png 只有 72×72，在 110dp 封面放大发虚，已弃用。
-const RANK_ICON = 'https://github.com/ciaotanjiajun/Music-Plugin-Bilibili/releases/download/bilibili-cover/rank_cover.jpg';
+// 音乐榜不再下发自制封面（原 rank_cover.jpg 已移除）：charts.list 与伪歌单详情的 coverUrl 统一为空字符串，
+// 由软件侧统一回退显示软件应用图标。
 // B 站音乐主分区 tid，搜索只取音乐区，避免全站视频混入曲库。
 const MUSIC_TID = 3;
 // 音乐区全部分区：旧编号 tid（主分区 3 + 子分区）与 v2 编号 tid_v2（主分区 1003 + 子分区 2016–2027）。
@@ -571,6 +568,8 @@ function dtoTrackFromSearch(v, fallbackOwner) {
     albumName: bvid ? ('B站视频 ' + bvid) : '哔哩哔哩',
     coverUrl: cover,
     durationMs: durSec * 1000,
+    // B 站每条曲目本身就是视频：mvId 统一设为 aid，mv.detail 用 aid 取单文件 mp4 直链。
+    mvId: aid > 0 ? aid : 0,
     tags: [],
   };
 }
@@ -589,6 +588,7 @@ function dtoTrackFromView(d) {
     albumName: bvid ? ('B站视频 ' + bvid) : '哔哩哔哩',
     coverUrl: fixUrl(m.pic),
     durationMs: durSec * 1000,
+    mvId: aid > 0 ? aid : 0,
     tags: [],
   };
 }
@@ -878,6 +878,130 @@ async function resolveStream(aid, br) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// MV（B 站每条曲目本身就是视频：mvId = aid，mv.detail 返回单文件 mp4 直链 + headers）
+// ---------------------------------------------------------------------------
+
+const MV_QUALITY_LABELS = { 16: '360', 32: '480', 64: '720', 80: '1080', 112: '1080+', 116: '1080P60', 120: '4K' };
+
+// 取单文件 mp4 的 playurl 数据：platform=html5 + high_quality=1 + qn=80 → durl 单文件 mp4（html5 最高 720P，无音视频分轨）。
+// ① 无签名 /x/player/playurl → ② WBI /x/player/wbi/playurl → ③ 纯 html5（不带 qn / high_quality）再兜一次。
+async function fetchMp4PlayUrl(d) {
+  const base = { cid: toInt(d.cid) };
+  if (toStr(d.bvid)) base.bvid = toStr(d.bvid);
+  else base.avid = toInt(d.aid);
+  const headers = { Referer: videoReferer(d) };
+  const attempt = async (params, label, useWbi) => {
+    try {
+      const r = useWbi
+        ? await getWbiJson('/x/player/wbi/playurl', params, { headers: headers })
+        : await getJson('/x/player/playurl', params, { headers: headers });
+      if (toInt(r.code) === 0 && r.data) return { ok: r };
+      const err = playUrlError(r);
+      hostLog(label + ' 返回 code=' + toInt(r.code, -1) + ' ' + apiMessage(r));
+      return { err: err };
+    } catch (e) {
+      hostLog(label + ' 失败：' + msgOf(e));
+      return { err: e };
+    }
+  };
+  const hq = Object.assign({}, base, { platform: 'html5', high_quality: 1, qn: 80 });
+  let res = await attempt(hq, 'mv playurl 无签名', false);
+  if (res.ok) return res.ok;
+  if (res.err && res.err.fatal) throw res.err;
+  let lastErr = res.err || null;
+  res = await attempt(hq, 'mv playurl WBI', true);
+  if (res.ok) return res.ok;
+  if (res.err && res.err.fatal) throw res.err;
+  if (res.err) lastErr = res.err;
+  res = await attempt(Object.assign({}, base, { platform: 'html5' }), 'mv playurl 无签名(html5)', false);
+  if (res.ok) return res.ok;
+  if (res.err && res.err.fatal) throw res.err;
+  throw (res.err || lastErr || new Error('获取视频地址失败'));
+}
+
+// 从 durl 结果里取单文件 mp4 候选地址（主地址在前，backup_url 在后）。没有 durl 返回 null。
+function mp4UrlsFromDurl(data) {
+  const d = asMap(data);
+  const durl = asList(d.durl);
+  if (!durl.length) return null;
+  if (durl.length > 1) hostLog('mv.detail：durl 共 ' + durl.length + ' 段，只取第 1 段（单文件 mp4）');
+  const first = asMap(durl[0]);
+  const urls = [];
+  const addUrl = (v) => {
+    if (Array.isArray(v)) {
+      for (const x of v) addUrl(x);
+      return;
+    }
+    const s = fixUrl(v);
+    if (s && urls.indexOf(s) < 0) urls.push(s);
+  };
+  addUrl(first.url);
+  addUrl(first.backup_url);
+  addUrl(first.backupUrl);
+  if (!urls.length) return null;
+  // 与音频候选地址同一套域名优先级：B 站自有 CDN（bilivideo / hdslb）在前，Akamai 镜像靠后（部分网络出口不可达）。
+  const rankHost = (u) => {
+    const host = u.replace(/^https?:\/\//, '').split('/')[0].toLowerCase();
+    if (host.indexOf('akamaized.net') >= 0) return 2;
+    if (host.indexOf('bilivideo.com') >= 0 || host.indexOf('hdslb.com') >= 0) return 0;
+    return 1;
+  };
+  const ordered = urls
+    .map((u, idx) => ({ u: u, idx: idx }))
+    .sort((a, b) => (rankHost(a.u) - rankHost(b.u)) || (a.idx - b.idx))
+    .map((x) => x.u);
+  return { urls: ordered, quality: toInt(d.quality), format: toStr(d.format) };
+}
+
+// mv.detail：返回 { id, name, artistName, artistId, coverUrl, durationMs, playCount, publishTime, url, urls, headers }。
+// url 为可直接播放的单文件 mp4 直链（playurl durl，不是分离的 DASH 音轨）；urls 为质量标签 + backup 候选地址；
+// headers 为播放器拉流所需的 Referer（视频页地址）+ User-Agent。版权 / 充电专属 / 地区限制等拿不到视频时抛出可读文案。
+async function fetchMvDetail(id) {
+  const aid = toInt(id);
+  if (aid <= 0) throw new Error('无效的视频 ID');
+  // 先取一次完整无签名 view：发现页 / 榜单缓存的条目可能只是列表摘要（缺少 stat.view 等完整字段）。
+  let d = null;
+  try {
+    d = await fetchViewUnsigned(aid);
+  } catch (e) {
+    if (isGoneCode(toInt(e && e.code, 0))) throw e;
+    hostLog('mv.detail view 无签名失败，回退：' + msgOf(e));
+  }
+  if (!d || !toInt(d.cid)) d = await ensureView(aid);
+  assertPlayable(d);
+  if (toInt(d.cid) <= 0) throw new Error('获取视频地址失败：缺少分 P 信息');
+  const r = await fetchMp4PlayUrl(d);
+  const data = asMap(r.data);
+  const mp4 = mp4UrlsFromDurl(data);
+  if (!mp4) throw new Error('该视频没有可用的视频流 | 可能受版权限制、需要大会员或充电专属');
+  const quality = mp4.quality;
+  const urls = {};
+  const qLabel = MV_QUALITY_LABELS[quality] || (quality > 0 ? String(quality) : 'mp4');
+  urls[qLabel] = mp4.urls[0];
+  for (let i = 1; i < mp4.urls.length; i++) urls['backup' + i] = mp4.urls[i];
+  const owner = ownerOf(d);
+  const stat = asMap(d.stat);
+  let durMs = parseDuration(d.duration) * 1000;
+  if (!durMs) durMs = toInt(data.timelength, 0);
+  return {
+    id: aid,
+    name: cleanTitle(d.title),
+    artistName: owner.name,
+    artistId: owner.mid,
+    coverUrl: fixUrl(d.pic),
+    durationMs: durMs,
+    playCount: toInt(stat.view),
+    publishTime: fmtDate(d.pubdate),
+    url: mp4.urls[0],
+    urls: urls,
+    headers: {
+      'User-Agent': UA,
+      'Referer': videoReferer(d),
+    },
+  };
+}
+
 function pickSubtitle(list) {
   const arr = asList(list).filter((e) => toStr(asMap(e).subtitle_url));
   if (!arr.length) return null;
@@ -893,52 +1017,92 @@ function pickSubtitle(list) {
   return asMap(arr[0]);
 }
 
-// 取字幕歌词：返回 { lrc, message }。message 非空表示「没有拿到字幕」的明确原因（写日志 + 随返回值带给宿主）。
-async function fetchSubtitleInfo(d) {
-  let r;
+// 从字幕 JSON 地址下载并转成 LRC。返回 { lrc, message }。
+async function downloadSubtitleLrc(url, sub, d, label) {
+  let resp;
   try {
-    r = await getJson('/x/player/v2', { aid: d.aid, cid: d.cid }, { headers: { Referer: videoReferer(d) } });
-  } catch (e) {
-    return { lrc: '', message: '字幕获取失败：' + msgOf(e) };
-  }
-  if (toInt(r.code) !== 0) {
-    return { lrc: '', message: '字幕获取失败：' + apiMessage(r) };
-  }
-  const data = asMap(r.data);
-  const subRoot = asMap(data.subtitle);
-  const subs = asList(subRoot.subtitles);
-  const needLogin = data.need_login_subtitle === true || subRoot.need_login_subtitle === true;
-  const sub = pickSubtitle(subs);
-  if (!sub) {
-    if (!hasLoginCookie() && (needLogin || subs.length === 0)) {
-      return {
-        lrc: '',
-        message: needLogin
-          ? '该视频的字幕需要登录后查看 | 请先登录哔哩哔哩账号'
-          : '该视频没有字幕 | 未登录时 B 站也不下发字幕列表，登录后可获取 CC / AI 字幕',
-      };
-    }
-    return { lrc: '', message: '该视频没有字幕' };
-  }
-  const url = fixUrl(sub.subtitle_url);
-  if (!url) return { lrc: '', message: '该视频没有字幕' };
-  try {
-    const resp = await rawRequest(url, { headers: { Referer: videoReferer(d) } });
-    const body = asMap(parseJsonResponse(resp));
-    const rows = asList(body.body);
-    const out = [];
-    for (const e of rows) {
-      const m = asMap(e);
-      const content = toStr(m.content).replace(/\r?\n/g, ' ');
-      if (!content) continue;
-      out.push('[' + lrcTime(m.from) + ']' + content);
-    }
-    if (!out.length) return { lrc: '', message: '该视频的字幕内容为空' };
-    hostLog('字幕命中：' + toStr(sub.lan) + (sub.lan_doc ? '（' + toStr(sub.lan_doc) + '）' : '') + '，' + out.length + ' 行');
-    return { lrc: out.join('\n'), message: '' };
+    resp = await rawRequest(url, { headers: { Referer: videoReferer(d) } });
   } catch (e) {
     return { lrc: '', message: '字幕下载失败：' + msgOf(e) };
   }
+  const status = toInt(resp && resp.status, 0);
+  if (status !== 200 && status !== 206) {
+    return { lrc: '', message: '字幕下载失败：HTTP ' + status };
+  }
+  const body = asMap(parseJsonResponse(resp));
+  const rows = asList(body.body);
+  const out = [];
+  for (const e of rows) {
+    const m = asMap(e);
+    const content = toStr(m.content).replace(/\r?\n/g, ' ');
+    if (!content) continue;
+    out.push('[' + lrcTime(m.from) + ']' + content);
+  }
+  if (!out.length) return { lrc: '', message: '该视频的字幕内容为空' };
+  hostLog('字幕命中（' + label + '）：' + toStr(sub.lan) + (sub.lan_doc ? '（' + toStr(sub.lan_doc) + '）' : '')
+    + '，' + out.length + ' 行');
+  return { lrc: out.join('\n'), message: '' };
+}
+
+// 取字幕歌词：返回 { lrc, message }。message 非空表示「没有拿到字幕」的明确原因（写日志 + 随返回值带给宿主）。
+// B 站只在登录后才下发 CC / AI 字幕列表：两条接口都经 rawRequest / getJson / getWbiJson 自动附带 Cookie（含 SESSDATA）。
+// ① 无签名 /x/player/v2 → ② 没拿到可用字幕（接口失败 / 返回 -352 / 列表为空）再试 WBI 签名 /x/player/wbi/v2；
+// 拿到字幕列表后按语言优先级 pickSubtitle（人工 CC 简体 → 繁体 → AI 字幕 ai-zh → ai-en → …）下载转 LRC。
+async function fetchSubtitleInfo(d) {
+  const params = { aid: toInt(d.aid), cid: toInt(d.cid) };
+  const headers = { Referer: videoReferer(d) };
+  const attempts = [
+    { label: 'player/v2', run: () => getJson('/x/player/v2', params, { headers: headers }) },
+    { label: 'player/wbi/v2', run: () => getWbiJson('/x/player/wbi/v2', params, { headers: headers }) },
+  ];
+  let first = null;        // 首个请求成功（code=0）的接口返回摘要：{ needLogin, subsCount }
+  let firstErr = '';       // 第一条失败原因（两条接口都失败时兜底文案）
+  let lastEmpty = '';      // 拿到字幕列表但内容为空 / 下载失败时的文案
+  for (const at of attempts) {
+    let r;
+    try {
+      r = await at.run();
+    } catch (e) {
+      hostLog('字幕 ' + at.label + ' 失败：' + msgOf(e));
+      if (!firstErr) firstErr = '字幕获取失败：' + msgOf(e);
+      continue;
+    }
+    if (toInt(r.code) !== 0) {
+      hostLog('字幕 ' + at.label + ' 返回 code=' + toInt(r.code, -1) + ' ' + apiMessage(r));
+      if (!firstErr) firstErr = '字幕获取失败：' + apiMessage(r);
+      continue;
+    }
+    const data = asMap(r.data);
+    const subRoot = asMap(data.subtitle);
+    const subs = asList(subRoot.subtitles);
+    const needLogin = data.need_login_subtitle === true || subRoot.need_login_subtitle === true;
+    if (!first) first = { needLogin: needLogin, subsCount: subs.length };
+    else if (needLogin && !first.needLogin) first.needLogin = true;
+    const sub = pickSubtitle(subs);
+    if (!sub) continue;
+    const url = fixUrl(sub.subtitle_url);
+    if (!url) continue;
+    const got = await downloadSubtitleLrc(url, sub, d, at.label);
+    if (got.lrc) return got;
+    lastEmpty = got.message;
+  }
+  if (first) {
+    const loggedIn = hasLoginCookie();
+    if (first.needLogin) {
+      return {
+        lrc: '',
+        message: loggedIn
+          ? '字幕需要登录后查看 | 登录状态可能已失效，请重新登录哔哩哔哩账号'
+          : '字幕需要登录后查看 | 请先登录哔哩哔哩账号，登录后可获取 CC / AI 字幕',
+      };
+    }
+    if (lastEmpty) return { lrc: '', message: lastEmpty };
+    if (!loggedIn && first.subsCount === 0) {
+      return { lrc: '', message: '该视频没有字幕 | 未登录时 B 站不下发字幕列表，登录后可获取 CC / AI 字幕' };
+    }
+    return { lrc: '', message: '该视频没有字幕' };
+  }
+  return { lrc: '', message: firstErr || '字幕获取失败' };
 }
 
 function dtoVideoWiki(d) {
@@ -1182,7 +1346,8 @@ async function pseudoPlaylistDetail(id) {
     const info = {
       id: pid,
       name: chart.name,
-      coverUrl: RANK_ICON,
+      // 封面由软件侧统一回退显示软件应用图标：这里只返回空字符串。
+      coverUrl: '',
       trackCount: tracks.length,
       creatorName: '哔哩哔哩',
       subscribed: true,
@@ -1389,7 +1554,7 @@ async function pollQrLogin(key) {
 // ---------------------------------------------------------------------------
 
 const CAPABILITIES = [
-  'search', 'track', 'stream', 'lyric', 'recommend', 'recommend.public',
+  'search', 'track', 'stream', 'mv', 'lyric', 'recommend', 'recommend.public',
   'artist', 'chart', 'user', 'wiki', 'auth', 'auth.qr', 'auth.cookie',
 ];
 
@@ -1490,7 +1655,7 @@ async function dispatch(method, p) {
       return dtoVideoWiki(d);
     }
     case 'mv.detail':
-      throw new Error('B站插件把每条视频作为曲目播放，不提供独立 MV 解析');
+      return await fetchMvDetail(i('id'));
 
     // ---------------- 发现 / 歌单 / 榜单 ----------------
     case 'recommend.daily':
@@ -1505,7 +1670,7 @@ async function dispatch(method, p) {
         playlist: {
           id: 30000 + toInt(c.rid),
           name: c.name,
-          coverUrl: RANK_ICON,
+          coverUrl: '',
           trackCount: 0,
           creatorName: '哔哩哔哩',
           subscribed: true,
