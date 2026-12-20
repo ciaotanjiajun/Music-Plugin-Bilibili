@@ -1,7 +1,7 @@
 /**
  * @id bilibili
  * @name 哔哩哔哩
- * @version 2026.12.20.2
+ * @version 2026.12.20.3
  * @description 哔哩哔哩 | B站在线源 | 纯 JavaScript 插件「统一协议 v1」| Windows / Android 共用同一份脚本
  * @author ciaotanjiajun
  * @capabilities search,track,stream,lyric,recommend,artist,chart,user,wiki
@@ -11,7 +11,7 @@
 // 插件版本号单一来源：头部的 @version 与 handshake 返回值都从 PLUGIN_VERSION 取。
 // 口径与主程序一致：正式版 YYYY.MM.DD（只有日期，发普通 GitHub Release）；
 // 测试/debug 版 YYYY.MM.DD.N（日期后加 .N，发 Pre-release）。
-const PLUGIN_VERSION = '2026.12.20.2';
+const PLUGIN_VERSION = '2026.12.20.3';
 
 const API_HOST = 'https://api.bilibili.com';
 const PASSPORT_HOST = 'https://passport.bilibili.com';
@@ -681,12 +681,8 @@ function dtoVideoWiki(d) {
 }
 
 // ---------------------------------------------------------------------------
-// 发现 / 排行 / 榜单（使用固定伪歌单，不依赖账号）
+// 发现 / 排行 / 榜单（只保留音乐榜，不伪造热门歌单与私人FM）
 // ---------------------------------------------------------------------------
-
-const PSEUDO_PLAYLISTS = [
-  { id: 20001, name: '音乐区排行', coverUrl: RANK_ICON, trackCount: 0, creatorName: '哔哩哔哩', subscribed: true },
-];
 
 const CHARTS = [
   { rid: MUSIC_TID, name: '音乐榜' },
@@ -724,9 +720,6 @@ function rotateTracks(list, start, count) {
 
 async function pseudoPlaylistDetail(id) {
   const pid = toInt(id);
-  if (pid === 20001) {
-    return { playlist: PSEUDO_PLAYLISTS[0], tracks: await fetchRanking(MUSIC_TID, 'all') };
-  }
   if (pid >= 30000 && pid < 40000) {
     const rid = pid - 30000;
     let chart = null;
@@ -929,14 +922,11 @@ async function dispatch(method, p) {
       const dayIndex = Math.floor(Date.now() / 86400000);
       return rotateTracks(list, dayIndex * 20, 20);
     }
-    case 'recommend.fm': {
-      const list = await fetchRanking(MUSIC_TID, 'all');
-      const minuteIndex = Math.floor(Date.now() / 60000);
-      return rotateTracks(list, minuteIndex * 5, 20);
-    }
+    case 'recommend.fm':
+      throw new Error('哔哩哔哩没有私人FM');
     case 'recommend.playlists':
     case 'playlist.hot':
-      return PSEUDO_PLAYLISTS.map(dtoPseudoPlaylist);
+      return [];
     case 'charts.list':
       return CHARTS.map((c) => ({
         playlist: {
