@@ -80,5 +80,5 @@ jobs:
             gh release create "$cover_tag" assets/rank_cover.jpg \
               --prerelease \
               --title "音乐榜封面（静态资源）" \
-              --notes "音乐榜详情页封面 rank_cover.jpg（1024×1024，自绘）。固定 tag 的 Pre-release，供插件 RANK_ICON 引用，不参与插件版本更新。"
+              --notes "音乐榜详情页封面 rank_cover.jpg（1024×1024，扁平纯色底自绘：B 站粉 #FB7299 + 白色双八分音符，无渐变无阴影）。固定 tag 的 Pre-release，供插件 RANK_ICON 引用，不参与插件版本更新。"
           fi
