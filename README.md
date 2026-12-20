@@ -8,7 +8,7 @@
 > ### 免责与分发来源声明
 >
 > 1. **零中转服务器**：本仓库只分发 JavaScript 插件脚本，**不设立、不运营、不持有任何用于存储、托管或分发视频、音频流、字幕、封面或元数据的服务器**。
-> 2. **数据源直连**：插件在运行时由用户本机**直接向哔哩哔哩公开接口请求**曲目信息、封面、字幕与音频流；匿名访问所需的 `buvid` 等 Cookie 只保存在用户本机「宿主数据目录 `<数据根>/plugins/bilibili/state.json`」。
+> 2. **数据源直连**：插件在运行时由用户本机**直接向哔哩哔哩公开接口请求**曲目信息、封面、字幕与音频流；匿名访问所需的 `buvid` 与登录后的账号 Cookie「`SESSDATA` 等」只保存在用户本机「宿主数据目录 `<数据根>/plugins/bilibili/state.json`」。
 > 3. **原包与安全**：插件不对在线源返回的任何内容做二次打包、注入或篡改。
 > 4. **版权与合规**：所有视频、音频、字幕、封面、商标的版权均归各自权利人所有。用户需自行判断使用场景的合法性，并遵守哔哩哔哩的服务条款与版权规范。本仓库与插件均与哔哩哔哩官方无任何隶属关系。
 
@@ -26,14 +26,15 @@
 
 ## 特性概览
 
-- **免登录首版**：无需账号即可搜索、取流播放、浏览推荐、榜单、评论与百科；不宣称账号登录、收藏夹、歌单管理、发评论等能力。
+- **免登录可用 + 可选登录**：无需账号即可搜索、取流播放、浏览推荐、榜单、评论与百科；登录开放「扫码 | Cookie（`SESSDATA`）」两种方式，登录后可读到账号昵称 / 头像 / 会员态与字幕歌词；收藏夹、歌单管理、红心、发评论等能力仍不宣称。
 - **在线搜索**：WBI 签名接口仅在音乐主分区「`tids=3`」检索视频作为曲目，不返回全站非音乐视频；UP 主「作为歌手」独立检索，支持分页；搜索歌单 | 播客 | 用户结果为空，不伪造数据。
 - **播放取流**：以 `bvid + cid` 请求 DASH 音轨，按音质优先级「`30280 / 30232 / 30216` 与码率」选流，失败回退 `durl`；自动附带 `User-Agent` 与 `Referer` 请求头。
-- **风控处理**：首次调用 `finger/spi` 获取并持久化 `buvid3 / buvid4`，遇到 412 自动刷新 `buvid` 重试一次；WBI `img_key / sub_key` 从 `/x/web-interface/nav` 获取，按 mixin 表生成 32 位签名 key，缓存 8 小时。
-- **发现 | 榜单**：每日推荐从音乐区排行按日轮换切片；只保留音乐榜，不伪造热门歌单或私人 FM，不混入全站 | 鬼畜 | 舞蹈 | 游戏等非音乐榜单。
+- **风控处理**：首次调用 `finger/spi` 获取并持久化 `buvid3 / buvid4 / b_nut`，并用生成的指纹载荷调用一次 `ExClimbWuzhi` 激活 `buvid`；遇到 HTTP 412 或 code `-412 / -352` 自动刷新 `buvid` 与 WBI 密钥后重试一次；WBI `img_key / sub_key` 从 `/x/web-interface/nav` 获取，按 mixin 表生成 32 位签名 key，缓存 8 小时。
+- **账号登录**：声明 `auth / auth.qr / auth.cookie` 能力——网页扫码登录「`qrcode/generate` + `qrcode/poll`」并回写 `SESSDATA / bili_jct` 等 Cookie 到本机 `state.json`；Cookie 登录直接粘贴含 `SESSDATA` 的 Cookie 串「或只填 `SESSDATA`」，先经 `nav` 校验有效再落盘；退出登录调用 `login/exit/v2` 并清掉登录 Cookie，只保留 `buvid` 设备指纹。手机号 / 短信验证码登录明确不支持。
+- **发现 | 榜单**：每日推荐读取 B 站网页首页推荐流「`wbi/index/top/feed/rcmd`」，只保留 av 视频、过滤广告与直播卡片，并声明 `recommend.public`，未登录也可加载；榜单只保留音乐榜，不伪造热门歌单或私人 FM，不混入全站 | 鬼畜 | 舞蹈 | 游戏等非音乐榜单。
 - **UP 主**：主页信息卡「`card`」；UP 主作品因 Space WBI 风控，走「UP 主名称搜索 + 尽量按 mid 过滤」只读兜底。
 - **评论**：只读浏览热门 | 最新评论「WBI 主楼接口」；首版不支持发布或撤回评论，宿主内对应输入框呈只读态。
-- **字幕歌词**：读取 `player/v2` 字幕列表，按 `zh-CN / zh-Hans / zh-Hant / ai-zh / zh / en / ai-en` 顺序挑选并转 LRC；匿名请求下 B 站不返回字幕列表，此时歌词为空，不编造假歌词。
+- **字幕歌词**：读取 `player/v2` 字幕列表，按 `zh-CN / zh-Hans / zh-Hant / ai-zh / zh / en / ai-en` 顺序挑选并转 LRC；匿名请求下 B 站不返回字幕列表「`need_login_subtitle`」，此时歌词为空，登录后且视频上传了字幕时可取到，不编造假歌词。
 - **歌曲百科**：从视频详情生成「视频信息 | UP 主 | 数据 | 简介」栏目。
 - **纯 JavaScript**：脚本内置 UTF-8 | MD5 等工具，无任何宿主扩展依赖；联网统一走宿主提供的 `musicHost.request`。
 
@@ -41,11 +42,11 @@
 
 | 在线源 | 标识 | 搜索 \| 详情 | 登录 | 歌单 | 推荐 \| 榜单 | 歌词 | 评论 | 百科 |
 |---|---|---|---|---|---|---|---|---|
-| **哔哩哔哩** | `bilibili` | ✅ 音乐区视频 \| UP 主 | ⛔ 首版未开放 | ⛔ 仅只读榜单 | ✅ 每日推荐 \| 音乐榜 | ⚠️ 匿名通常为空 | 👁 只读浏览 | ✅ |
+| **哔哩哔哩** | `bilibili` | ✅ 音乐区视频 \| UP 主 | ✅ 扫码 \| Cookie | ⛔ 仅只读榜单 | ✅ 每日推荐 \| 音乐榜 | ⚠️ 匿名通常为空 | 👁 只读浏览 | ✅ |
 
 说明：
 
-- 当前源码：[`plugins/bilibili/plugin.js`](plugins/bilibili/plugin.js)，`@capabilities`：`search, track, stream, lyric, recommend, artist, chart, user, wiki`。
+- 当前源码：[`plugins/bilibili/plugin.js`](plugins/bilibili/plugin.js)，`@capabilities`：`search, track, stream, lyric, recommend, recommend.public, artist, chart, user, wiki, auth, auth.qr, auth.cookie`。
 - 插件分正式版 | 测试版双通道，随宿主「设置 → 更新渠道」切换；稳定版只接收正式版本，测试版可额外接收测试版更新。
 - 音轨实际可用清晰度取决于视频本身与 B 站返回的 DASH 音轨；需要登录才可看的视频或字幕不会绕开限制。
 
@@ -60,7 +61,7 @@
 
 - 单文件 JavaScript，头部 JSDoc 声明 `@id` | `@name` | `@version` | `@description` | `@author` | `@capabilities` | `@updateUrl`；
 - 导出 `module.exports = { dispatch(method, params) }`；
-- 当前 `bilibili` 插件实现的方法：`handshake`、`search.tracks` | `search.artists`「`search.users` | `search.playlists` | `search.podcastShows` 返回空」、`track.detail`、`stream.resolve`、`lyric.get`、`track.wiki`、`recommend.daily` | `recommend.fm` | `recommend.playlists`、`playlist.hot` | `playlist.get`、`charts.list`、`artist.detail` | `artist.songs`、`comments.get`「`comments.add` | `comments.delete` 明确提示不支持」、`auth.state` | `auth.account`「未登录态」、`user.detail` | `user.level`、`shutdown` 等；
+- 当前 `bilibili` 插件实现的方法：`handshake`、`search.tracks` | `search.artists`「`search.users` | `search.playlists` | `search.podcastShows` 返回空」、`track.detail`、`stream.resolve`、`lyric.get`、`track.wiki`、`recommend.daily` | `recommend.fm` | `recommend.playlists`、`playlist.hot` | `playlist.get`、`charts.list`、`artist.detail` | `artist.songs`、`comments.get`「`comments.add` | `comments.delete` 明确提示不支持」、`auth.state` | `auth.account` | `auth.qr.create` | `auth.qr.poll` | `auth.login.cookie` | `auth.logout`「`auth.login.phone` | `auth.login.sms` | `auth.sms.send` 明确提示改用扫码或 Cookie」、`user.detail` | `user.level`、`shutdown` 等；
 - 完整协议与宿主 API 见主程序仓库的 [`docs/PLUGIN_PROTOCOL.md`](https://github.com/ciaotanjiajun/Music/blob/main/docs/PLUGIN_PROTOCOL.md)。
 - 第三方可以按同一协议自写在线源插件，通过宿主插件页导入即可运行。
 
@@ -70,10 +71,11 @@
 
 ## 已知限制
 
-- **字幕需登录**：B 站匿名 `player/v2` 返回 `need_login_subtitle` 且字幕列表为空，首版不提供歌词；播放器歌词页将显示无歌词，而非伪造内容。
-- **账号能力未开放**：扫码登录 | Cookie | 手机登录、收藏夹、歌单管理、红心、发布评论与撤回评论均未在首版实现，宿主会按插件声明的能力隐藏对应入口或给出明确提示。
+- **字幕需登录**：B 站匿名 `player/v2` 返回 `need_login_subtitle` 且字幕列表为空；登录后（扫码 / Cookie）会按语言优先级挑选并转 LRC，视频本身没有字幕时歌词仍为空，不伪造内容。
+- **账号能力范围**：登录开放「扫码」与「Cookie（`SESSDATA`）」，手机号 / 短信验证码登录不支持；收藏夹、歌单管理、红心、发布评论与撤回评论仍未实现，宿主会按插件声明的能力隐藏对应入口或给出明确提示。
+- **每日推荐范围**：`recommend.daily` 读取公开首页推荐流，只保留视频类卡片，内容为 B 站首页综合推荐、不限于音乐区；登录后随账号个性化。
 - **UP 主作品列表**：Space WBI 接口存在额外风控，当前通过搜索 UP 主名称并按 `mid` 过滤兜底，结果可能少于 UP 主主页实际投稿。
-- **音质**：匿名环境下可取的音轨受 B 站限制；如需更高清晰度或完整内容，后续版本再评估账号登录支持。
+- **音质**：匿名与登录状态下可取的音轨取决于视频本身与 B 站返回的 DASH 音轨；需要登录才可看的视频或字幕不会绕开限制。
 
 ## 免责声明
 

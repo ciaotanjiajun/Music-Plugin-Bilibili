@@ -1,17 +1,17 @@
 /**
  * @id bilibili
  * @name 哔哩哔哩
- * @version 2026.12.20.3
+ * @version 2026.12.20.4
  * @description 哔哩哔哩 | B站在线源 | 纯 JavaScript 插件「统一协议 v1」| Windows / Android 共用同一份脚本
  * @author ciaotanjiajun
- * @capabilities search,track,stream,lyric,recommend,artist,chart,user,wiki
+ * @capabilities search,track,stream,lyric,recommend,recommend.public,artist,chart,user,wiki,auth,auth.qr,auth.cookie
  * @updateUrl https://github.com/ciaotanjiajun/Music-Plugin-Bilibili/releases/latest/download/bilibili.js
  */
 
 // 插件版本号单一来源：头部的 @version 与 handshake 返回值都从 PLUGIN_VERSION 取。
 // 口径与主程序一致：正式版 YYYY.MM.DD（只有日期，发普通 GitHub Release）；
 // 测试/debug 版 YYYY.MM.DD.N（日期后加 .N，发 Pre-release）。
-const PLUGIN_VERSION = '2026.12.20.3';
+const PLUGIN_VERSION = '2026.12.20.4';
 
 const API_HOST = 'https://api.bilibili.com';
 const PASSPORT_HOST = 'https://passport.bilibili.com';
@@ -20,6 +20,13 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
 const REFERER = 'https://www.bilibili.com/';
 const COOKIE_KEY = 'cookies';
 const WBI_KEY = 'wbi';
+const DEVICE_COOKIE_KEYS = new Set([
+  'buvid3', 'buvid4', 'b_nut', 'buvid_fp', 'b_lsid', '_uuid',
+]);
+const COOKIE_ATTRS = new Set([
+  'max-age', 'expires', 'path', 'domain', 'secure', 'httponly',
+  'samesite', 'priority', 'version',
+]);
 const WBI_INDEX = [
   46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5,
   49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55,
@@ -51,6 +58,23 @@ function utf8Bytes(str) {
     } else {
       out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
     }
+  }
+  return out;
+}
+
+const B64_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+function base64FromBytes(bytes) {
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i] & 0xff;
+    const b1 = i + 1 < bytes.length ? bytes[i + 1] & 0xff : 0;
+    const b2 = i + 2 < bytes.length ? bytes[i + 2] & 0xff : 0;
+    out += B64_ALPHABET[b0 >> 2];
+    out += B64_ALPHABET[((b0 & 0x03) << 4) | (b1 >> 4)];
+    out += i + 1 < bytes.length
+      ? B64_ALPHABET[((b1 & 0x0f) << 2) | (b2 >> 6)] : '=';
+    out += i + 2 < bytes.length ? B64_ALPHABET[b2 & 0x3f] : '=';
   }
   return out;
 }
@@ -173,7 +197,7 @@ function parseJsonResponse(resp) {
 }
 
 // ---------------------------------------------------------------------------
-// 会话状态（buvid / WBI key；首版不接账号登录）
+// 会话状态（buvid 指纹 / WBI key / 登录 Cookie）
 // ---------------------------------------------------------------------------
 
 let state = {};
@@ -206,6 +230,52 @@ function saveState() {
 function cookieHeader() {
   return Object.keys(cookies).map((k) => k + '=' + cookies[k]).join('; ');
 }
+function hasLoginCookie() {
+  return !!toStr(cookies.SESSDATA);
+}
+function csrfToken() {
+  return toStr(cookies.bili_jct);
+}
+function mergeCookieString(raw) {
+  let text = toStr(raw);
+  if (!text) return;
+  if (/^cookie\s*:/i.test(text)) text = text.replace(/^cookie\s*:/i, '');
+  for (const part of text.split(/[;\r\n]+/)) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const name = part.slice(0, eq).trim();
+    const value = part.slice(eq + 1).trim();
+    if (!name || name.indexOf(' ') >= 0 || !value || value === 'deleted') continue;
+    if (COOKIE_ATTRS.has(name.toLowerCase())) continue;
+    cookies[name] = value;
+  }
+}
+function captureCookies(setCookie) {
+  const text = toStr(setCookie);
+  if (!text) return false;
+  let changed = false;
+  const parts = text.split(/,(?=\s*[A-Za-z_][A-Za-z0-9_]*=)/);
+  for (const part of parts) {
+    const first = part.trim().split(';')[0].trim();
+    const eq = first.indexOf('=');
+    if (eq <= 0) continue;
+    const name = first.slice(0, eq).trim();
+    const value = first.slice(eq + 1).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || !value || value === 'deleted') continue;
+    if (cookies[name] !== value) {
+      cookies[name] = value;
+      changed = true;
+    }
+  }
+  if (changed) saveState();
+  return changed;
+}
+function clearLoginCookies() {
+  for (const k of Object.keys(cookies)) {
+    if (!DEVICE_COOKIE_KEYS.has(k)) delete cookies[k];
+  }
+  saveState();
+}
 function rawRequest(url, opts) {
   const extra = opts && opts.headers ? opts.headers : {};
   const headers = Object.assign({
@@ -225,8 +295,46 @@ function rawRequest(url, opts) {
   });
 }
 
+function randomFingerprintPayload() {
+  const bytes = [];
+  for (let i = 0; i < 32; i++) bytes.push(Math.floor(Math.random() * 256));
+  bytes.push(0, 0, 0, 0, 73, 69, 78, 68);
+  for (let i = 0; i < 4; i++) bytes.push(Math.floor(Math.random() * 256));
+  const b64 = base64FromBytes(bytes);
+  return JSON.stringify({
+    3064: 1,
+    '39c8': '333.1387.fp.risk',
+    '3c43': { adca: 'Linux', bfe9: b64.slice(-50) },
+  });
+}
+
+// 参照 PiliPlus：buvid3 生成后需激活一次（ExClimbWuzhi），否则部分网络出口会被判定为 -352 风控。
+async function activateBuvid() {
+  if (state.buvidActivated) return;
+  state.buvidActivated = true;
+  saveState();
+  try {
+    const resp = await rawRequest(API_HOST + '/x/internal/gaia-gateway/ExClimbWuzhi', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Origin': 'https://www.bilibili.com',
+      },
+      body: JSON.stringify({ payload: randomFingerprintPayload() }),
+    });
+    const j = parseJsonResponse(resp);
+    hostLog('buvid 激活结果：HTTP ' + toInt(resp.status, 0) + ' code=' + toInt(j.code, -1));
+  } catch (e) {
+    hostLog('buvid 激活失败：' + (e && e.message ? e.message : e));
+  }
+}
+
 async function ensureBuvid(force) {
-  if (!force && cookies.buvid3) return;
+  const ready = !!(cookies.buvid3 && cookies.b_nut);
+  if (!force && ready) {
+    if (!state.buvidActivated) await activateBuvid();
+    return;
+  }
   if (buvidPending) return buvidPending;
   buvidPending = (async () => {
     try {
@@ -236,7 +344,10 @@ async function ensureBuvid(force) {
       if (toInt(j.code, -1) === 0 && d.b_3) {
         cookies.buvid3 = String(d.b_3);
         if (d.b_4) cookies.buvid4 = String(d.b_4);
+        cookies.b_nut = String(Math.floor(Date.now() / 1000));
+        state.buvidActivated = false;
         saveState();
+        await activateBuvid();
       }
     } catch (e) {
       hostLog('获取 buvid 失败：' + (e && e.message ? e.message : e));
@@ -262,17 +373,32 @@ function extractWbiName(url) {
   return dot > 0 ? file.slice(0, dot) : file;
 }
 
+function isRiskResponse(resp, j) {
+  const code = toInt(j && j.code, 0);
+  return toInt(resp && resp.status, 0) === 412 || code === -412 || code === -352;
+}
+function isRiskError(e) {
+  const code = e && typeof e.code === 'number' ? e.code : 0;
+  return code === -412 || code === -352;
+}
+
 async function ensureRequest(url, opts) {
   let resp = await rawRequest(url, opts);
   let j = parseJsonResponse(resp);
-  if (resp.status === 412 || toInt(j.code) === -412) {
-    hostLog('触发 412，刷新 buvid 后重试一次');
+  if (isRiskResponse(resp, j)) {
+    hostLog('触发风控 HTTP ' + toInt(resp.status, 0) + ' code=' + toInt(j.code, 0)
+      + '，刷新 buvid / WBI 后重试一次');
+    wbiCache = null;
+    delete state[WBI_KEY];
+    state.buvidActivated = false;
     await ensureBuvid(true);
     resp = await rawRequest(url, opts);
     j = parseJsonResponse(resp);
   }
-  if (resp.status === 412 || toInt(j.code) === -412 || toInt(j.code) === -352) {
-    throw new Error('哔哩哔哩风控校验失败，请稍后重试');
+  if (isRiskResponse(resp, j)) {
+    const err = new Error('哔哩哔哩风控校验失败，请稍后重试');
+    err.code = toInt(j.code, toInt(resp && resp.status, -352));
+    throw err;
   }
   if (toInt(j.code) === -799 || toInt(j.code) === -509) {
     throw new Error('哔哩哔哩请求过于频繁，请稍后再试');
@@ -330,9 +456,20 @@ function signWbi(params, key) {
 
 async function getWbiJson(path, params, opts) {
   await ensureBuvid();
-  const key = await loadWbiKey();
-  const q = signWbi(params, key);
-  return await ensureRequest(API_HOST + path + '?' + q, opts);
+  let key = await loadWbiKey();
+  try {
+    const q = signWbi(params, key);
+    return await ensureRequest(API_HOST + path + '?' + q, opts);
+  } catch (e) {
+    if (!isRiskError(e)) throw e;
+    hostLog('WBI 请求仍被风控，强制刷新 WBI 密钥后再试一次');
+    wbiCache = null;
+    delete state[WBI_KEY];
+    saveState();
+    key = await loadWbiKey();
+    const q = signWbi(params, key);
+    return await ensureRequest(API_HOST + path + '?' + q, opts);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -448,25 +585,6 @@ function dtoTrackFromRawVideo(raw) {
   return dtoTrackFromView(view || raw);
 }
 
-function rememberSearchVideo(v) {
-  const m = asMap(v);
-  const aid = toInt(m.aid);
-  if (!aid) return;
-  const key = String(aid);
-  if (viewCache[key] && viewCache[key].cid) return;
-  const owner = ownerOf(m);
-  viewCache[key] = {
-    aid: aid,
-    bvid: toStr(m.bvid),
-    cid: 0,
-    partial: true,
-    title: cleanTitle(m.title),
-    pic: fixUrl(m.pic),
-    duration: parseDuration(m.duration),
-    owner: { mid: owner.mid, name: owner.name, face: owner.face },
-  };
-}
-
 function rememberView(d) {
   const m = asMap(d);
   const aid = toInt(m.aid);
@@ -490,7 +608,7 @@ async function ensureView(aid) {
   const key = String(id);
   const cached = viewCache[key];
   if (cached && cached.cid) return cached;
-  const r = await getJson('/x/web-interface/view', { aid: id });
+  const r = await getWbiJson('/x/web-interface/wbi/view', { aid: id });
   if (toInt(r.code) !== 0 || !r.data) {
     throw new Error('获取视频信息失败：' + apiMessage(r));
   }
@@ -520,7 +638,6 @@ async function searchVideos(keyword, page, pageSize) {
   if (toInt(r.code) !== 0) throw new Error('搜索失败：' + apiMessage(r));
   const data = asMap(r.data);
   const raw = asList(data.result);
-  for (const item of raw) rememberSearchVideo(item);
   return {
     items: raw.filter((e) => toInt(asMap(e).aid) > 0),
     total: toInt(data.numResults, raw.length),
@@ -580,7 +697,7 @@ function audioUrl(a) {
 
 async function resolveStream(aid, br) {
   const d = await ensureView(aid);
-  const r = await getJson('/x/player/playurl', {
+  const r = await getWbiJson('/x/player/wbi/playurl', {
     bvid: d.bvid,
     cid: d.cid,
     fnval: 16,
@@ -701,12 +818,45 @@ function dtoPseudoPlaylist(p) {
 }
 
 async function fetchRanking(rid, type) {
-  const r = await getJson('/x/web-interface/ranking/v2', {
+  const r = await getWbiJson('/x/web-interface/ranking/v2', {
     rid: toInt(rid),
     type: toStr(type, 'all') || 'all',
   });
   if (toInt(r.code) !== 0 || !r.data) throw new Error('榜单加载失败：' + apiMessage(r));
   return asList(asMap(r.data).list).map(dtoTrackFromRawVideo);
+}
+
+function dtoTrackFromRcmd(v) {
+  const m = asMap(v);
+  const aid = toInt(m.id, toInt(m.aid));
+  const mapped = Object.assign({}, m, { aid: aid });
+  return dtoTrackFromSearch(mapped, m.owner);
+}
+
+// B 站网页首页推荐（与 PiliPlus 同源）：只保留 av 视频，过滤广告与直播等卡片。
+async function fetchHomeRecommend(ps) {
+  const size = Math.max(1, Math.min(30, toInt(ps, 20) || 20));
+  const r = await getWbiJson('/x/web-interface/wbi/index/top/feed/rcmd', {
+    version: 1,
+    feed_version: 'V8',
+    homepage_ver: 1,
+    ps: size,
+    fresh_idx: 0,
+    brush: 0,
+    fresh_type: 4,
+  });
+  if (toInt(r.code) !== 0 || !r.data) {
+    throw new Error('每日推荐加载失败：' + apiMessage(r));
+  }
+  const out = [];
+  for (const raw of asList(asMap(r.data).item)) {
+    const m = asMap(raw);
+    const goto = toStr(m.goto);
+    if (goto !== 'av' && goto !== 'video') continue;
+    const t = dtoTrackFromRcmd(m);
+    if (toInt(t.id) > 0) out.push(t);
+  }
+  return out;
 }
 
 function rotateTracks(list, start, count) {
@@ -815,12 +965,128 @@ async function fetchComments(aid, limit, offset) {
 }
 
 // ---------------------------------------------------------------------------
+// 账号：Web 扫码登录 / Cookie 登录 / 账号资料 / 退出
+// ---------------------------------------------------------------------------
+
+async function fetchAccount() {
+  if (!hasLoginCookie()) return { loggedIn: false };
+  const nav = await getJson('/x/web-interface/nav');
+  const code = toInt(nav.code, -1);
+  if (code === -101) {
+    clearLoginCookies();
+    return { loggedIn: false };
+  }
+  const d = asMap(nav.data);
+  if (code !== 0 || d.isLogin !== true) return { loggedIn: false };
+  const vip = asMap(d.vipInfo);
+  const vipOn = toInt(d.vipStatus) === 1 || toInt(vip.vipType) > 0;
+  return {
+    loggedIn: true,
+    userId: toInt(d.mid),
+    nickname: toStr(d.uname, '哔哩哔哩用户'),
+    avatarUrl: fixUrl(d.face),
+    vip: vipOn,
+  };
+}
+
+async function loginWithCookie(raw) {
+  const text = toStr(raw);
+  if (!text) throw new Error('请填写 Cookie');
+  const prev = Object.assign({}, cookies);
+  if (text.indexOf('=') < 0) cookies.SESSDATA = text;
+  else mergeCookieString(text);
+  if (!hasLoginCookie()) {
+    cookies = prev;
+    throw new Error('Cookie 中缺少 SESSDATA');
+  }
+  saveState();
+  try {
+    const acc = await fetchAccount();
+    if (!acc.loggedIn) throw new Error('SESSDATA 无效或已过期，请重新填写');
+    return acc;
+  } catch (e) {
+    cookies = prev;
+    saveState();
+    throw e;
+  }
+}
+
+async function logoutAccount() {
+  const csrf = csrfToken();
+  if (hasLoginCookie() && csrf) {
+    try {
+      const resp = await rawRequest(PASSPORT_HOST + '/login/exit/v2', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Referer': 'https://www.bilibili.com/',
+        },
+        body: 'biliCSRF=' + encodeURIComponent(csrf),
+      });
+      hostLog('退出登录 HTTP ' + toInt(resp && resp.status, 0));
+    } catch (e) {
+      hostLog('退出登录请求失败：' + (e && e.message ? e.message : e));
+    }
+  }
+  clearLoginCookies();
+  return { ok: true };
+}
+
+async function createQrLogin() {
+  const resp = await rawRequest(PASSPORT_HOST + '/x/passport-login/web/qrcode/generate', {
+    headers: { 'Referer': 'https://www.bilibili.com/' },
+  });
+  const j = parseJsonResponse(resp);
+  const d = asMap(j.data);
+  if (toInt(j.code, -1) !== 0 || !toStr(d.url) || !toStr(d.qrcode_key)) {
+    throw new Error('获取登录二维码失败：' + apiMessage(j));
+  }
+  return { key: toStr(d.qrcode_key), url: toStr(d.url) };
+}
+
+async function pollQrLogin(key) {
+  const k = toStr(key);
+  if (!k) return { status: 'failed', message: '缺少二维码 key' };
+  const resp = await rawRequest(
+    PASSPORT_HOST + '/x/passport-login/web/qrcode/poll?qrcode_key=' + encodeURIComponent(k),
+    { headers: { 'Referer': 'https://www.bilibili.com/' } },
+  );
+  captureCookies(asMap(resp.headers)['set-cookie']);
+  const j = parseJsonResponse(resp);
+  if (toInt(j.code, -1) !== 0) {
+    return { status: 'failed', message: apiMessage(j) };
+  }
+  const d = asMap(j.data);
+  const code = toInt(d.code, -1);
+  if (code === 86038) return { status: 'expired', message: '二维码已过期，请刷新' };
+  if (code === 86101) return { status: 'waiting', message: '等待扫码' };
+  if (code === 86090) return { status: 'scanned', message: '已扫码，请在手机上确认' };
+  if (code === 0) {
+    if (!hasLoginCookie()) {
+      return { status: 'failed', message: '登录成功但未取到 SESSDATA | 请改用 Cookie 登录' };
+    }
+    let acc = null;
+    try {
+      acc = await fetchAccount();
+    } catch (e) {
+      hostLog('扫码成功后读取账号失败：' + (e && e.message ? e.message : e));
+    }
+    return {
+      status: 'authorized',
+      message: '登录成功',
+      account: acc && acc.loggedIn ? acc : undefined,
+    };
+  }
+  return { status: 'failed', message: toStr(d.message, apiMessage(j)) };
+}
+
+// ---------------------------------------------------------------------------
 // 协议 v1 分发
 // ---------------------------------------------------------------------------
 
 const CAPABILITIES = [
-  'search', 'track', 'stream', 'lyric', 'recommend', 'artist', 'chart',
-  'user', 'wiki',
+  'search', 'track', 'stream', 'lyric', 'recommend', 'recommend.public',
+  'artist', 'chart', 'user', 'wiki', 'auth', 'auth.qr', 'auth.cookie',
 ];
 
 function pageResult(items, total, offset, limit, hasMore) {
@@ -917,11 +1183,8 @@ async function dispatch(method, p) {
       throw new Error('B站插件把每条视频作为曲目播放，不提供独立 MV 解析');
 
     // ---------------- 发现 / 歌单 / 榜单 ----------------
-    case 'recommend.daily': {
-      const list = await fetchRanking(MUSIC_TID, 'all');
-      const dayIndex = Math.floor(Date.now() / 86400000);
-      return rotateTracks(list, dayIndex * 20, 20);
-    }
+    case 'recommend.daily':
+      return await fetchHomeRecommend(20);
     case 'recommend.fm':
       throw new Error('哔哩哔哩没有私人FM');
     case 'recommend.playlists':
@@ -992,23 +1255,25 @@ async function dispatch(method, p) {
       return pageResult(r.items, r.total, i('offset'), 50, r.hasMore);
     }
 
-    // ---------------- 账号（首版只读匿名态） ----------------
+    // ---------------- 账号（扫码 / Cookie / 退出） ----------------
     case 'auth.state':
-      return { hasSession: false, loggedIn: false };
+      return { hasSession: hasLoginCookie(), loggedIn: hasLoginCookie() };
     case 'auth.account':
-      return { loggedIn: false };
+      return await fetchAccount();
     case 'auth.qr.create':
-      throw new Error('B站插件首版暂未开放账号登录，可直接搜索并播放');
+      return await createQrLogin();
     case 'auth.qr.poll':
-      return { status: 'failed', message: 'B站插件首版暂未开放账号登录' };
-    case 'auth.login.cookie':
-      throw new Error('B站插件首版暂未开放账号登录，可直接搜索并播放');
+      return await pollQrLogin(s('key'));
+    case 'auth.login.cookie': {
+      const account = await loginWithCookie(s('raw'));
+      return { ok: true, account: account };
+    }
     case 'auth.login.phone':
     case 'auth.login.sms':
     case 'auth.sms.send':
-      throw new Error('B站插件首版暂未开放账号登录，可直接搜索并播放');
+      throw new Error('哔哩哔哩暂不支持手机号或验证码登录 | 请使用扫码或 Cookie 登录');
     case 'auth.logout':
-      return { ok: true };
+      return await logoutAccount();
     case 'user.detail': {
       const data = await fetchUserCard(i('uid'));
       const card = asMap(data.card);
