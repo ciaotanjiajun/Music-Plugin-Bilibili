@@ -1,8 +1,8 @@
 /**
  * @id bilibili
  * @name 哔哩哔哩
- * @version 2026.12.20.1
- * @description 哔哩哔哩（B站）在线源 | 纯 JavaScript 插件「统一协议 v1」| Windows / Android 共用同一份脚本
+ * @version 2026.12.20.2
+ * @description 哔哩哔哩 | B站在线源 | 纯 JavaScript 插件「统一协议 v1」| Windows / Android 共用同一份脚本
  * @author ciaotanjiajun
  * @capabilities search,track,stream,lyric,recommend,artist,chart,user,wiki
  * @updateUrl https://github.com/ciaotanjiajun/music-plugin-bilibili/releases/latest/download/bilibili.js
@@ -11,7 +11,7 @@
 // 插件版本号单一来源：头部的 @version 与 handshake 返回值都从 PLUGIN_VERSION 取。
 // 口径与主程序一致：正式版 YYYY.MM.DD（只有日期，发普通 GitHub Release）；
 // 测试/debug 版 YYYY.MM.DD.N（日期后加 .N，发 Pre-release）。
-const PLUGIN_VERSION = '2026.12.20.1';
+const PLUGIN_VERSION = '2026.12.20.2';
 
 const API_HOST = 'https://api.bilibili.com';
 const PASSPORT_HOST = 'https://passport.bilibili.com';
@@ -168,7 +168,7 @@ function parseJsonResponse(resp) {
     return v && typeof v === 'object' ? v : {};
   } catch (_) {
     const status = resp && resp.status ? resp.status : -1;
-    return { code: status === 412 ? -412 : -1, message: '接口返回异常（HTTP ' + status + '）' };
+    return { code: status === 412 ? -412 : -1, message: '接口返回异常 | HTTP ' + status };
   }
 }
 
@@ -602,7 +602,7 @@ async function resolveStream(aid, br) {
     const dur = asList(data.durl);
     if (dur.length) url = toStr(asMap(dur[0]).url);
   }
-  if (!url) throw new Error('该视频没有可用的音频流（可能是充电专属或受版权限制）');
+  if (!url) throw new Error('该视频没有可用的音频流 | 可能是充电专属或受版权限制');
   return {
     url: url,
     headers: {
