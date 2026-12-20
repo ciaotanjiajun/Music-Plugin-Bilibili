@@ -5,7 +5,7 @@
  * @description 哔哩哔哩 | B站在线源 | 纯 JavaScript 插件「统一协议 v1」| Windows / Android 共用同一份脚本
  * @author ciaotanjiajun
  * @capabilities search,track,stream,lyric,recommend,artist,chart,user,wiki
- * @updateUrl https://github.com/ciaotanjiajun/music-plugin-bilibili/releases/latest/download/bilibili.js
+ * @updateUrl https://github.com/ciaotanjiajun/Music-Plugin-Bilibili/releases/latest/download/bilibili.js
  */
 
 // 插件版本号单一来源：头部的 @version 与 handshake 返回值都从 PLUGIN_VERSION 取。

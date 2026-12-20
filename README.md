@@ -1,4 +1,4 @@
-# 哔哩哔哩插件 | MusicPluginBilibili
+# 哔哩哔哩插件 | Music-Plugin-Bilibili
 
 **「音乐」播放器的哔哩哔哩「B 站」在线源插件仓库**：与主程序仓库 [`ciaotanjiajun/Music`](https://github.com/ciaotanjiajun/Music) 完全分离，只维护哔哩哔哩「`bilibili`」这一个在线源，源码位于 `plugins/bilibili/plugin.js`。单文件 JavaScript，同一份脚本在 Windows 与 Android 宿主「QuickJS 运行时」上运行。
 
@@ -14,7 +14,7 @@
 
 ## 目录
 
-- [哔哩哔哩插件 | MusicPluginBilibili](#哔哩哔哩插件--musicpluginbilibili)
+- [哔哩哔哩插件 | Music-Plugin-Bilibili](#哔哩哔哩插件--music-plugin-bilibili)
   - [目录](#目录)
   - [特性概览](#特性概览)
   - [支持的在线源](#支持的在线源)
@@ -52,7 +52,7 @@
 ## 安装
 
 - 应用内「设置 → 插件管理」或插件页的「官方插件」卡片一键安装 | 更新：宿主会从本仓库最新 Release 下载 `bilibili.js` 并比较 `@version`。
-- 手动安装地址：<https://github.com/ciaotanjiajun/MusicPluginBilibili/releases/latest/download/bilibili.js>
+- 手动安装地址：<https://github.com/ciaotanjiajun/Music-Plugin-Bilibili/releases/latest/download/bilibili.js>
 - 也可以在播放器插件页「＋」里「从地址导入」或「从文件导入」该 `.js`「Android 走 SAF」。
 - 安装后落盘在宿主数据目录 `<数据根>/plugins/bilibili/`「`plugin.js` | `manifest.json` | `state.json`」；Windows 与 Android 完全同构。
 
