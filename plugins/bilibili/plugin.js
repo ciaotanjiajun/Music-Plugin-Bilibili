@@ -1,7 +1,7 @@
 /**
  * @id bilibili
  * @name 哔哩哔哩
- * @version 2026.12.20.4
+ * @version 2026.12.20.5
  * @description 哔哩哔哩 | B站在线源 | 纯 JavaScript 插件「统一协议 v1」| Windows / Android 共用同一份脚本
  * @author ciaotanjiajun
  * @capabilities search,track,stream,lyric,recommend,recommend.public,artist,chart,user,wiki,auth,auth.qr,auth.cookie
@@ -11,7 +11,7 @@
 // 插件版本号单一来源：头部的 @version 与 handshake 返回值都从 PLUGIN_VERSION 取。
 // 口径与主程序一致：正式版 YYYY.MM.DD（只有日期，发普通 GitHub Release）；
 // 测试/debug 版 YYYY.MM.DD.N（日期后加 .N，发 Pre-release）。
-const PLUGIN_VERSION = '2026.12.20.4';
+const PLUGIN_VERSION = '2026.12.20.5';
 
 const API_HOST = 'https://api.bilibili.com';
 const PASSPORT_HOST = 'https://passport.bilibili.com';
@@ -38,6 +38,10 @@ const SEARCH_PAGE_MAX = 50;
 const RANK_ICON = 'https://s1.hdslb.com/bfs/static/jinkela/popular/assets/icon_rank.png';
 // B 站音乐主分区 tid，搜索只取音乐区，避免全站视频混入曲库。
 const MUSIC_TID = 3;
+// 音乐区全部分区：旧编号 tid（主分区 3 + 子分区）与 v2 编号 tid_v2（主分区 1003 + 子分区 2016–2027）。
+// 每日推荐按条目自己的 tid / tid_v2 / tname 判定是否属于音乐区，避免首页综合视频混入。
+const MUSIC_TIDS = new Set([3, 28, 29, 30, 31, 59, 130, 193, 194, 243, 244, 265, 266, 267]);
+const MUSIC_TIDS_V2 = new Set([1003, 2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025, 2026, 2027]);
 
 // ---------------------------------------------------------------------------
 // 基础工具：UTF-8 / MD5（纯 JS，无任何宿主扩展依赖）
@@ -833,7 +837,20 @@ function dtoTrackFromRcmd(v) {
   return dtoTrackFromSearch(mapped, m.owner);
 }
 
-// B 站网页首页推荐（与 PiliPlus 同源）：只保留 av 视频，过滤广告与直播等卡片。
+// 音乐区判定：tname 含「音乐」，或 tid / tid_v2 属于音乐分区（主分区 + 全部子分区）。
+function isMusicPartition(v) {
+  const m = asMap(v);
+  const tid = toInt(m.tid, toInt(m.typeid));
+  if (tid > 0 && MUSIC_TIDS.has(tid)) return true;
+  const tid2 = toInt(m.tid_v2, toInt(m.tidv2));
+  if (tid2 > 0 && MUSIC_TIDS_V2.has(tid2)) return true;
+  const tname = toStr(m.tname, toStr(m.tname_v2, toStr(m.tnamev2, toStr(m.typename))));
+  return tname.indexOf('音乐') >= 0;
+}
+
+// B 站网页首页推荐流（与 PiliPlus 同源）中明确属于音乐分区的 av 视频。
+// 首页推荐条目本身不带分区字段（无 tid / tname），无法按分区字段确认属于音乐区的一律不纳入；
+// 不逐条调用 wbi/view 回查分区——十几条并发查详情会触发 B 站 -352 风控。
 async function fetchHomeRecommend(ps) {
   const size = Math.max(1, Math.min(30, toInt(ps, 20) || 20));
   const r = await getWbiJson('/x/web-interface/wbi/index/top/feed/rcmd', {
@@ -853,9 +870,86 @@ async function fetchHomeRecommend(ps) {
     const m = asMap(raw);
     const goto = toStr(m.goto);
     if (goto !== 'av' && goto !== 'video') continue;
+    const hasPartition = m.tid !== undefined || m.typeid !== undefined || m.tname !== undefined
+      || m.typename !== undefined || m.tid_v2 !== undefined || m.tname_v2 !== undefined;
+    if (!hasPartition || !isMusicPartition(m)) continue;
     const t = dtoTrackFromRcmd(m);
     if (toInt(t.id) > 0) out.push(t);
   }
+  return out;
+}
+
+// 音乐区最新投稿（rid=3）：条目自带 tid / tname / tidv2 / tnamev2，逐条按音乐分区字段过滤。
+async function fetchMusicRegionFeed(ps, pn) {
+  const size = Math.max(1, Math.min(50, toInt(ps, 20) || 20));
+  const page = Math.max(1, toInt(pn, 1) || 1);
+  const r = await getJson('/x/web-interface/newlist', { rid: MUSIC_TID, ps: size, pn: page });
+  if (toInt(r.code) !== 0 || !r.data) throw new Error('音乐区最新投稿加载失败：' + apiMessage(r));
+  const out = [];
+  for (const raw of asList(asMap(r.data).archives)) {
+    const m = asMap(raw);
+    if (!isMusicPartition(m)) continue;
+    const t = dtoTrackFromRawVideo(m);
+    if (toInt(t.id) > 0) out.push(t);
+  }
+  return out;
+}
+
+// 每日推荐：只返回音乐区视频，不混入非音乐视频，也不返回空列表。
+// 取数顺序：① 首页推荐流里自带音乐分区字段的条目（无法确认分区的直接丢弃）
+// → ② 音乐区最新投稿第 1 页（按分区字段过滤，最多取一半）→ ③ 音乐榜按日轮换补足
+// → ④ 音乐榜不可用时再用音乐区最新投稿第 2 页补足。
+async function fetchMusicRecommend(ps) {
+  const size = Math.max(1, Math.min(30, toInt(ps, 20) || 20));
+  const out = [];
+  const seen = new Set();
+  const push = (t) => {
+    const id = toInt(asMap(t).id);
+    if (id <= 0 || seen.has(id)) return false;
+    seen.add(id);
+    out.push(t);
+    return true;
+  };
+  const addAll = (list, max) => {
+    let added = 0;
+    for (const t of list) {
+      if (out.length >= size || added >= max) break;
+      if (push(t)) added++;
+    }
+  };
+  try {
+    addAll(await fetchHomeRecommend(size), size);
+  } catch (e) {
+    hostLog('每日推荐首页流不可用：' + (e && e.message ? e.message : e));
+  }
+  if (out.length < size) {
+    try {
+      addAll(await fetchMusicRegionFeed(size, 1), Math.floor(size / 2));
+    } catch (e) {
+      hostLog('每日推荐音乐区最新投稿不可用：' + (e && e.message ? e.message : e));
+    }
+  }
+  if (out.length < size) {
+    let list = [];
+    try {
+      list = await fetchRanking(MUSIC_TID, 'all');
+    } catch (e) {
+      hostLog('每日推荐音乐榜补足失败：' + (e && e.message ? e.message : e));
+    }
+    const dayIndex = Math.floor(Date.now() / 86400000);
+    for (const t of rotateTracks(list, dayIndex * 20, list.length)) {
+      if (out.length >= size) break;
+      push(t);
+    }
+  }
+  if (out.length < size) {
+    try {
+      addAll(await fetchMusicRegionFeed(size, 2), size);
+    } catch (e) {
+      hostLog('每日推荐音乐区最新投稿第 2 页不可用：' + (e && e.message ? e.message : e));
+    }
+  }
+  if (!out.length) throw new Error('每日推荐暂时没有可用的音乐内容，请稍后重试');
   return out;
 }
 
@@ -1184,7 +1278,7 @@ async function dispatch(method, p) {
 
     // ---------------- 发现 / 歌单 / 榜单 ----------------
     case 'recommend.daily':
-      return await fetchHomeRecommend(20);
+      return await fetchMusicRecommend(20);
     case 'recommend.fm':
       throw new Error('哔哩哔哩没有私人FM');
     case 'recommend.playlists':
