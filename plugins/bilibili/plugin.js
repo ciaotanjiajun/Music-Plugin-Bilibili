@@ -1,7 +1,7 @@
 /**
  * @id bilibili
  * @name 哔哩哔哩
- * @version 2026.12.20
+ * @version 2026.12.20.1
  * @description 哔哩哔哩（B站）在线源 | 纯 JavaScript 插件「统一协议 v1」| Windows / Android 共用同一份脚本
  * @author ciaotanjiajun
  * @capabilities search,track,stream,lyric,recommend,artist,chart,user,wiki
@@ -11,7 +11,7 @@
 // 插件版本号单一来源：头部的 @version 与 handshake 返回值都从 PLUGIN_VERSION 取。
 // 口径与主程序一致：正式版 YYYY.MM.DD（只有日期，发普通 GitHub Release）；
 // 测试/debug 版 YYYY.MM.DD.N（日期后加 .N，发 Pre-release）。
-const PLUGIN_VERSION = '2026.12.20';
+const PLUGIN_VERSION = '2026.12.20.1';
 
 const API_HOST = 'https://api.bilibili.com';
 const PASSPORT_HOST = 'https://passport.bilibili.com';
@@ -29,8 +29,8 @@ const WBI_INDEX = [
 const WBI_TTL_MS = 8 * 60 * 60 * 1000;
 const SEARCH_PAGE_MAX = 50;
 const RANK_ICON = 'https://s1.hdslb.com/bfs/static/jinkela/popular/assets/icon_rank.png';
-const WEEKLY_ICON = 'https://s1.hdslb.com/bfs/static/jinkela/popular/assets/icon_weekly.png';
-const HISTORY_ICON = 'https://s1.hdslb.com/bfs/static/jinkela/popular/assets/icon_history.png';
+// B 站音乐主分区 tid，搜索只取音乐区，避免全站视频混入曲库。
+const MUSIC_TID = 3;
 
 // ---------------------------------------------------------------------------
 // 基础工具：UTF-8 / MD5（纯 JS，无任何宿主扩展依赖）
@@ -515,6 +515,7 @@ async function searchVideos(keyword, page, pageSize) {
     page_size: ps,
     order: 'totalrank',
     platform: 'pc',
+    tids: MUSIC_TID,
   }, { headers: { Referer: 'https://search.bilibili.com/' } });
   if (toInt(r.code) !== 0) throw new Error('搜索失败：' + apiMessage(r));
   const data = asMap(r.data);
@@ -685,21 +686,10 @@ function dtoVideoWiki(d) {
 
 const PSEUDO_PLAYLISTS = [
   { id: 20001, name: '音乐区排行', coverUrl: RANK_ICON, trackCount: 0, creatorName: '哔哩哔哩', subscribed: true },
-  { id: 20002, name: '全站排行', coverUrl: RANK_ICON, trackCount: 0, creatorName: '哔哩哔哩', subscribed: true },
-  { id: 20003, name: '入站必刷', coverUrl: HISTORY_ICON, trackCount: 0, creatorName: '哔哩哔哩', subscribed: true },
-  { id: 20004, name: '每周必看', coverUrl: WEEKLY_ICON, trackCount: 0, creatorName: '哔哩哔哩', subscribed: true },
 ];
 
 const CHARTS = [
-  { rid: 3, name: '音乐榜' },
-  { rid: 0, name: '全站榜' },
-  { rid: 119, name: '鬼畜榜' },
-  { rid: 129, name: '舞蹈榜' },
-  { rid: 168, name: '国创相关' },
-  { rid: 4, name: '游戏榜' },
-  { rid: 36, name: '知识榜' },
-  { rid: 5, name: '娱乐榜' },
-  { rid: 181, name: '影视榜' },
+  { rid: MUSIC_TID, name: '音乐榜' },
 ];
 
 function dtoPseudoPlaylist(p) {
@@ -723,45 +713,19 @@ async function fetchRanking(rid, type) {
   return asList(asMap(r.data).list).map(dtoTrackFromRawVideo);
 }
 
-async function fetchPopular(page, pageSize) {
-  const r = await getJson('/x/web-interface/popular', {
-    pn: Math.max(1, toInt(page, 1)),
-    ps: Math.max(1, Math.min(50, toInt(pageSize, 20) || 20)),
-  });
-  if (toInt(r.code) !== 0 || !r.data) throw new Error('热门加载失败：' + apiMessage(r));
-  return asList(asMap(r.data).list).map(dtoTrackFromRawVideo);
-}
-
-async function fetchPrecious() {
-  const r = await getJson('/x/web-interface/popular/precious', { page_size: 50, page: 1 });
-  if (toInt(r.code) !== 0 || !r.data) throw new Error('入站必刷加载失败：' + apiMessage(r));
-  return asList(asMap(r.data).list).map(dtoTrackFromRawVideo);
-}
-
-async function fetchWeekly() {
-  const listRes = await getJson('/x/web-interface/popular/series/list');
-  if (toInt(listRes.code) !== 0) throw new Error('每周必看加载失败：' + apiMessage(listRes));
-  const first = asMap(asList(asMap(listRes.data).list)[0]);
-  const number = toInt(first.number);
-  if (!number) throw new Error('暂时没有每周必看列表');
-  const one = await getJson('/x/web-interface/popular/series/one', { number: number });
-  if (toInt(one.code) !== 0 || !one.data) throw new Error('每周必看加载失败：' + apiMessage(one));
-  return asList(asMap(one.data).list).map(dtoTrackFromRawVideo);
+function rotateTracks(list, start, count) {
+  const out = [];
+  if (!list.length) return out;
+  const offset = ((start % list.length) + list.length) % list.length;
+  const total = Math.min(count, list.length);
+  for (let i = 0; i < total; i++) out.push(list[(offset + i) % list.length]);
+  return out;
 }
 
 async function pseudoPlaylistDetail(id) {
   const pid = toInt(id);
   if (pid === 20001) {
-    return { playlist: PSEUDO_PLAYLISTS[0], tracks: await fetchRanking(3, 'all') };
-  }
-  if (pid === 20002) {
-    return { playlist: PSEUDO_PLAYLISTS[1], tracks: await fetchRanking(0, 'all') };
-  }
-  if (pid === 20003) {
-    return { playlist: PSEUDO_PLAYLISTS[2], tracks: await fetchPrecious() };
-  }
-  if (pid === 20004) {
-    return { playlist: PSEUDO_PLAYLISTS[3], tracks: await fetchWeekly() };
+    return { playlist: PSEUDO_PLAYLISTS[0], tracks: await fetchRanking(MUSIC_TID, 'all') };
   }
   if (pid >= 30000 && pid < 40000) {
     const rid = pid - 30000;
@@ -778,7 +742,7 @@ async function pseudoPlaylistDetail(id) {
     };
     return { playlist: info, tracks: await fetchRanking(rid, 'all') };
   }
-  throw new Error('B站插件首版暂未开放收藏夹歌单');
+  throw new Error('未知歌单');
 }
 
 // ---------------------------------------------------------------------------
@@ -960,11 +924,15 @@ async function dispatch(method, p) {
       throw new Error('B站插件把每条视频作为曲目播放，不提供独立 MV 解析');
 
     // ---------------- 发现 / 歌单 / 榜单 ----------------
-    case 'recommend.daily':
-      return await fetchPopular(1, 20);
+    case 'recommend.daily': {
+      const list = await fetchRanking(MUSIC_TID, 'all');
+      const dayIndex = Math.floor(Date.now() / 86400000);
+      return rotateTracks(list, dayIndex * 20, 20);
+    }
     case 'recommend.fm': {
-      const pn = 1 + (Math.floor(Date.now() / 60000) % 3);
-      return await fetchPopular(pn, 20);
+      const list = await fetchRanking(MUSIC_TID, 'all');
+      const minuteIndex = Math.floor(Date.now() / 60000);
+      return rotateTracks(list, minuteIndex * 5, 20);
     }
     case 'recommend.playlists':
     case 'playlist.hot':
