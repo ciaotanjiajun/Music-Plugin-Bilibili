@@ -1,0 +1,64 @@
+name: Publish Bilibili plugin
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'plugins/bilibili/plugin.js'
+      - '.github/workflows/release-bilibili.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-bilibili:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read plugin version
+        id: ver
+        shell: bash
+        run: |
+          v=$(sed -n 's/^ \* @version //p' plugins/bilibili/plugin.js | head -n 1 | tr -d '\r')
+          if [ -z "$v" ]; then echo 'missing @version' >&2; exit 1; fi
+          # 与主程序一致的双通道口径：
+          #   正式版 YYYY.MM.DD   → 普通 GitHub Release（Latest，附 bilibili.js）
+          #   测试版 YYYY.MM.DD.N → Pre-release（prerelease=true，附 bilibili.js，不影响 Latest；N = 当天第 N 版）
+          if ! [[ "$v" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[1-9][0-9]*)?$ ]]; then
+            echo "invalid @version '$v': expected YYYY.MM.DD (stable) or YYYY.MM.DD.N (test)" >&2
+            exit 1
+          fi
+          if [[ "$v" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]+$ ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "Plugin version: $v"
+
+      - name: Publish GitHub Release (stable Latest / test Pre-release)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="bilibili-v${{ steps.ver.outputs.version }}"
+          pre_flag="${{ steps.ver.outputs.prerelease }}"
+          cp plugins/bilibili/plugin.js bilibili.js
+          sha=$(sha256sum bilibili.js | awk '{print $1}')
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" bilibili.js --clobber
+            if [ "$pre_flag" = "true" ]; then
+              gh release edit "$tag" --prerelease >/dev/null
+            fi
+          else
+            pre=()
+            if [ "$pre_flag" = "true" ]; then pre+=(--prerelease); fi
+            gh release create "$tag" bilibili.js \
+              --title "哔哩哔哩插件 ${{ steps.ver.outputs.version }}" \
+              "${pre[@]}" \
+              --notes "自动发布自 main@${GITHUB_SHA}。SHA256: \`$sha\`"
+          fi

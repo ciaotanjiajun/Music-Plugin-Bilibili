@@ -1,0 +1,1115 @@
+/**
+ * @id bilibili
+ * @name 哔哩哔哩
+ * @version 2026.12.20
+ * @description 哔哩哔哩（B站）在线源 | 纯 JavaScript 插件「统一协议 v1」| Windows / Android 共用同一份脚本
+ * @author ciaotanjiajun
+ * @capabilities search,track,stream,lyric,recommend,artist,chart,user,wiki
+ * @updateUrl https://github.com/ciaotanjiajun/music-plugin-bilibili/releases/latest/download/bilibili.js
+ */
+
+// 插件版本号单一来源：头部的 @version 与 handshake 返回值都从 PLUGIN_VERSION 取。
+// 口径与主程序一致：正式版 YYYY.MM.DD（只有日期，发普通 GitHub Release）；
+// 测试/debug 版 YYYY.MM.DD.N（日期后加 .N，发 Pre-release）。
+const PLUGIN_VERSION = '2026.12.20';
+
+const API_HOST = 'https://api.bilibili.com';
+const PASSPORT_HOST = 'https://passport.bilibili.com';
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+  + '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const REFERER = 'https://www.bilibili.com/';
+const COOKIE_KEY = 'cookies';
+const WBI_KEY = 'wbi';
+const WBI_INDEX = [
+  46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5,
+  49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55,
+  40, 61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57,
+  62, 11, 36, 20, 34, 44, 52,
+];
+const WBI_TTL_MS = 8 * 60 * 60 * 1000;
+const SEARCH_PAGE_MAX = 50;
+const RANK_ICON = 'https://s1.hdslb.com/bfs/static/jinkela/popular/assets/icon_rank.png';
+const WEEKLY_ICON = 'https://s1.hdslb.com/bfs/static/jinkela/popular/assets/icon_weekly.png';
+const HISTORY_ICON = 'https://s1.hdslb.com/bfs/static/jinkela/popular/assets/icon_history.png';
+
+// ---------------------------------------------------------------------------
+// 基础工具：UTF-8 / MD5（纯 JS，无任何宿主扩展依赖）
+// ---------------------------------------------------------------------------
+
+function utf8Bytes(str) {
+  const out = [];
+  for (let i = 0; i < str.length; i++) {
+    let c = str.charCodeAt(i);
+    if (c < 0x80) out.push(c);
+    else if (c < 0x800) {
+      out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+    } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < str.length) {
+      const c2 = str.charCodeAt(++i);
+      const cp = 0x10000 + ((c - 0xd800) << 10) + (c2 - 0xdc00);
+      out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f),
+        0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    } else {
+      out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+    }
+  }
+  return out;
+}
+
+function md5hex(str) {
+  const msg = utf8Bytes(str);
+  const len = msg.length;
+  const total = (((len + 8) >> 6) + 1) << 6;
+  const buf = new Array(total).fill(0);
+  for (let i = 0; i < len; i++) buf[i] = msg[i];
+  buf[len] = 0x80;
+  const bitLen = len * 8;
+  buf[total - 8] = bitLen & 0xff;
+  buf[total - 7] = (bitLen >>> 8) & 0xff;
+  buf[total - 6] = (bitLen >>> 16) & 0xff;
+  buf[total - 5] = (bitLen >>> 24) & 0xff;
+
+  const S = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+  ];
+  const K = [];
+  for (let i = 0; i < 64; i++) {
+    K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0;
+  }
+  const add = (a, b) => (a + b) >>> 0;
+  const rol = (x, c) => ((x << c) | (x >>> (32 - c))) >>> 0;
+  let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+  for (let off = 0; off < total; off += 64) {
+    const M = [];
+    for (let j = 0; j < 16; j++) {
+      M[j] = (buf[off + j * 4] | (buf[off + j * 4 + 1] << 8) |
+        (buf[off + j * 4 + 2] << 16) | (buf[off + j * 4 + 3] << 24)) >>> 0;
+    }
+    let A = a0, B = b0, C = c0, D = d0;
+    for (let i = 0; i < 64; i++) {
+      let F, g;
+      if (i < 16) { F = (B & C) | (~B & D); g = i; }
+      else if (i < 32) { F = (D & B) | (~D & C); g = (5 * i + 1) % 16; }
+      else if (i < 48) { F = B ^ C ^ D; g = (3 * i + 5) % 16; }
+      else { F = C ^ (B | ~D); g = (7 * i) % 16; }
+      F = add(add(add(F, A), K[i]), M[g]);
+      A = D; D = C; C = B; B = add(B, rol(F, S[i]));
+    }
+    a0 = add(a0, A); b0 = add(b0, B); c0 = add(c0, C); d0 = add(d0, D);
+  }
+  const hx = (n) => {
+    let s = '';
+    for (let i = 0; i < 4; i++) {
+      s += ((n >>> (i * 8)) & 0xff).toString(16).padStart(2, '0');
+    }
+    return s;
+  };
+  return hx(a0) + hx(b0) + hx(c0) + hx(d0);
+}
+
+// ---------------------------------------------------------------------------
+// 宿主接口：musicHost.request / state / saveState / log
+// ---------------------------------------------------------------------------
+
+function hostLog(msg) {
+  try { musicHost.log('[bili] ' + msg); } catch (_) {}
+}
+
+async function httpRequest(opts) {
+  try {
+    return await musicHost.request(opts);
+  } catch (e) {
+    throw new Error('网络请求失败：' + (e && e.message ? e.message : e));
+  }
+}
+
+function asMap(v) { return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; }
+function asList(v) { return Array.isArray(v) ? v : []; }
+function toInt(v, d) {
+  if (typeof v === 'number' && isFinite(v)) return Math.trunc(v);
+  if (typeof v === 'string' && v.trim() !== '' && isFinite(Number(v))) {
+    return Math.trunc(Number(v));
+  }
+  return d === undefined ? 0 : d;
+}
+function toStr(v, d) {
+  if (v === null || v === undefined) return d === undefined ? '' : d;
+  const s = String(v).trim();
+  return s === '' ? (d === undefined ? '' : d) : s;
+}
+function fixUrl(u) {
+  let s = toStr(u);
+  if (!s) return '';
+  if (s.indexOf('//') === 0) s = 'https:' + s;
+  else if (s.indexOf('http://') === 0) s = 'https://' + s.slice(7);
+  return s;
+}
+function buildQuery(params) {
+  const m = asMap(params);
+  const keys = Object.keys(m).sort();
+  const out = [];
+  for (const k of keys) {
+    const v = m[k];
+    if (v === undefined || v === null) continue;
+    out.push(encodeURIComponent(k) + '=' + encodeURIComponent(String(v)));
+  }
+  return out.join('&');
+}
+function apiMessage(r) {
+  const m = asMap(r);
+  return toStr(m.message, toStr(m.msg, '错误码 ' + toInt(m.code, -1)));
+}
+function parseJsonResponse(resp) {
+  const text = resp && resp.body ? String(resp.body) : '';
+  try {
+    const v = JSON.parse(text);
+    return v && typeof v === 'object' ? v : {};
+  } catch (_) {
+    const status = resp && resp.status ? resp.status : -1;
+    return { code: status === 412 ? -412 : -1, message: '接口返回异常（HTTP ' + status + '）' };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 会话状态（buvid / WBI key；首版不接账号登录）
+// ---------------------------------------------------------------------------
+
+let state = {};
+let cookies = {};
+let wbiCache = null;
+let buvidPending = null;
+let wbiPending = null;
+let viewCache = {};
+let artistNameCache = {};
+
+function loadState() {
+  state = musicHost.state && typeof musicHost.state === 'object'
+    ? Object.assign({}, musicHost.state) : {};
+  cookies = {};
+  const c = asMap(state[COOKIE_KEY]);
+  for (const k of Object.keys(c)) {
+    if (c[k] !== undefined && c[k] !== null && String(c[k]) !== '') {
+      cookies[k] = String(c[k]);
+    }
+  }
+  wbiCache = asMap(state[WBI_KEY]);
+}
+function saveState() {
+  state[COOKIE_KEY] = Object.assign({}, cookies);
+  if (wbiCache && wbiCache.key) state[WBI_KEY] = wbiCache;
+  else delete state[WBI_KEY];
+  musicHost.state = state;
+  musicHost.saveState(state);
+}
+function cookieHeader() {
+  return Object.keys(cookies).map((k) => k + '=' + cookies[k]).join('; ');
+}
+function rawRequest(url, opts) {
+  const extra = opts && opts.headers ? opts.headers : {};
+  const headers = Object.assign({
+    'User-Agent': UA,
+    'Referer': REFERER,
+    'Accept': 'application/json, text/plain, */*',
+    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.7',
+  }, extra);
+  if (Object.keys(cookies).length && !headers.Cookie && !headers.cookie) {
+    headers.Cookie = cookieHeader();
+  }
+  return httpRequest({
+    url: url,
+    method: (opts && opts.method) || 'GET',
+    headers: headers,
+    body: opts && opts.body !== undefined ? opts.body : undefined,
+  });
+}
+
+async function ensureBuvid(force) {
+  if (!force && cookies.buvid3) return;
+  if (buvidPending) return buvidPending;
+  buvidPending = (async () => {
+    try {
+      const resp = await rawRequest(API_HOST + '/x/frontend/finger/spi', { headers: {} });
+      const j = parseJsonResponse(resp);
+      const d = asMap(j.data);
+      if (toInt(j.code, -1) === 0 && d.b_3) {
+        cookies.buvid3 = String(d.b_3);
+        if (d.b_4) cookies.buvid4 = String(d.b_4);
+        saveState();
+      }
+    } catch (e) {
+      hostLog('获取 buvid 失败：' + (e && e.message ? e.message : e));
+    } finally {
+      buvidPending = null;
+    }
+  })();
+  return buvidPending;
+}
+
+function mixinKey(raw) {
+  let out = '';
+  for (const i of WBI_INDEX) {
+    if (i < raw.length) out += raw[i];
+  }
+  return out.slice(0, 32);
+}
+function extractWbiName(url) {
+  const s = toStr(url);
+  const slash = s.lastIndexOf('/');
+  const file = slash >= 0 ? s.slice(slash + 1) : s;
+  const dot = file.indexOf('.');
+  return dot > 0 ? file.slice(0, dot) : file;
+}
+
+async function ensureRequest(url, opts) {
+  let resp = await rawRequest(url, opts);
+  let j = parseJsonResponse(resp);
+  if (resp.status === 412 || toInt(j.code) === -412) {
+    hostLog('触发 412，刷新 buvid 后重试一次');
+    await ensureBuvid(true);
+    resp = await rawRequest(url, opts);
+    j = parseJsonResponse(resp);
+  }
+  if (resp.status === 412 || toInt(j.code) === -412 || toInt(j.code) === -352) {
+    throw new Error('哔哩哔哩风控校验失败，请稍后重试');
+  }
+  if (toInt(j.code) === -799 || toInt(j.code) === -509) {
+    throw new Error('哔哩哔哩请求过于频繁，请稍后再试');
+  }
+  return j;
+}
+
+async function getJson(path, params, opts) {
+  await ensureBuvid();
+  const q = buildQuery(params || {});
+  return await ensureRequest(API_HOST + path + (q ? '?' + q : ''), opts);
+}
+
+async function loadWbiKey() {
+  const now = Date.now();
+  if (wbiCache && wbiCache.key && now - toInt(wbiCache.ts) < WBI_TTL_MS) {
+    return wbiCache.key;
+  }
+  if (wbiPending) return wbiPending;
+  wbiPending = (async () => {
+    try {
+      const nav = await getJson('/x/web-interface/nav');
+      const wbi = asMap(asMap(nav.data).wbi_img);
+      const img = extractWbiName(wbi.img_url);
+      const sub = extractWbiName(wbi.sub_url);
+      if (!img || !sub) throw new Error('未取到 WBI 签名密钥');
+      const key = mixinKey(img + sub);
+      wbiCache = { key: key, ts: Date.now() };
+      saveState();
+      return key;
+    } finally {
+      wbiPending = null;
+    }
+  })();
+  return wbiPending;
+}
+
+function signWbi(params, key) {
+  const p = {};
+  const src = asMap(params);
+  for (const k of Object.keys(src)) {
+    const v = src[k];
+    if (v !== undefined && v !== null) p[k] = v;
+  }
+  p.wts = Math.floor(Date.now() / 1000);
+  const keys = Object.keys(p).sort();
+  const parts = [];
+  for (const k of keys) {
+    let v = String(p[k]).replace(/[!'()*]/g, '');
+    parts.push(encodeURIComponent(k) + '=' + encodeURIComponent(v));
+  }
+  const query = parts.join('&');
+  return query + '&w_rid=' + md5hex(query + key);
+}
+
+async function getWbiJson(path, params, opts) {
+  await ensureBuvid();
+  const key = await loadWbiKey();
+  const q = signWbi(params, key);
+  return await ensureRequest(API_HOST + path + '?' + q, opts);
+}
+
+// ---------------------------------------------------------------------------
+// DTO：把 B 站视频字段翻译成协议 v1 领域模型
+// ---------------------------------------------------------------------------
+
+function decodeHtml(s) {
+  let t = toStr(s);
+  t = t.replace(/&#x([0-9a-fA-F]+);/g, (_, h) => {
+    try { return String.fromCharCode(parseInt(h, 16)); } catch (_) { return ''; }
+  });
+  t = t.replace(/&#([0-9]+);/g, (_, n) => {
+    try { return String.fromCharCode(parseInt(n, 10)); } catch (_) { return ''; }
+  });
+  return t
+    .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&nbsp;/g, ' ');
+}
+function cleanTitle(s) {
+  let t = toStr(s).replace(/<[^>]*>/g, '');
+  t = decodeHtml(t).replace(/\s+/g, ' ').trim();
+  return t || '未命名视频';
+}
+function parseDuration(v) {
+  if (typeof v === 'number' && isFinite(v)) return Math.max(0, Math.trunc(v));
+  const s = toStr(v);
+  if (!s) return 0;
+  if (/^\d+$/.test(s)) return toInt(s);
+  const parts = s.split(':');
+  let sec = 0;
+  for (const p of parts) sec = sec * 60 + toInt(p);
+  return Math.max(0, sec);
+}
+function fmtDuration(sec) {
+  const n = Math.max(0, toInt(sec));
+  const h = Math.floor(n / 3600);
+  const m = Math.floor((n % 3600) / 60);
+  const s = n % 60;
+  const mm = String(m).padStart(2, '0');
+  const ss = String(s).padStart(2, '0');
+  return h > 0 ? h + ':' + mm + ':' + ss : m + ':' + ss;
+}
+function fmtDate(sec) {
+  const n = toInt(sec);
+  if (n <= 0) return '';
+  try {
+    const d = new Date(n * 1000);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return y + '-' + m + '-' + day;
+  } catch (_) { return ''; }
+}
+function lrcTime(sec) {
+  const ms = Math.max(0, Math.round(Number(sec || 0) * 1000));
+  const minute = Math.floor(ms / 60000);
+  const second = Math.floor((ms % 60000) / 1000);
+  const cent = Math.floor((ms % 1000) / 10);
+  return String(minute).padStart(2, '0') + ':' +
+    String(second).padStart(2, '0') + '.' + String(cent).padStart(2, '0');
+}
+
+function ownerOf(v, fallback) {
+  const m = asMap(v);
+  const owner = asMap(m.owner);
+  const fb = asMap(fallback);
+  return {
+    mid: toInt(owner.mid, toInt(m.mid, toInt(fb.mid))),
+    name: toStr(owner.name, toStr(m.author, toStr(fb.name, '未知UP主'))),
+    face: fixUrl(toStr(owner.face, toStr(fb.face))),
+  };
+}
+
+function dtoTrackFromSearch(v, fallbackOwner) {
+  const m = asMap(v);
+  const aid = toInt(m.aid);
+  const bvid = toStr(m.bvid);
+  const owner = ownerOf(m, fallbackOwner);
+  const cover = fixUrl(toStr(m.pic, toStr(m.cover, toStr(m.artwork))));
+  const durSec = parseDuration(m.duration);
+  return {
+    id: aid,
+    name: cleanTitle(toStr(m.title, toStr(m.name))),
+    artists: [{ id: owner.mid, name: owner.name }],
+    albumId: 0,
+    albumName: bvid ? ('B站视频 ' + bvid) : '哔哩哔哩',
+    coverUrl: cover,
+    durationMs: durSec * 1000,
+    tags: [],
+  };
+}
+
+function dtoTrackFromView(d) {
+  const m = asMap(d);
+  const aid = toInt(m.aid);
+  const bvid = toStr(m.bvid);
+  const owner = ownerOf(m);
+  const durSec = parseDuration(m.duration);
+  return {
+    id: aid,
+    name: cleanTitle(m.title),
+    artists: [{ id: owner.mid, name: owner.name }],
+    albumId: 0,
+    albumName: bvid ? ('B站视频 ' + bvid) : '哔哩哔哩',
+    coverUrl: fixUrl(m.pic),
+    durationMs: durSec * 1000,
+    tags: [],
+  };
+}
+
+function dtoTrackFromRawVideo(raw) {
+  const view = rememberView(raw);
+  return dtoTrackFromView(view || raw);
+}
+
+function rememberSearchVideo(v) {
+  const m = asMap(v);
+  const aid = toInt(m.aid);
+  if (!aid) return;
+  const key = String(aid);
+  if (viewCache[key] && viewCache[key].cid) return;
+  const owner = ownerOf(m);
+  viewCache[key] = {
+    aid: aid,
+    bvid: toStr(m.bvid),
+    cid: 0,
+    partial: true,
+    title: cleanTitle(m.title),
+    pic: fixUrl(m.pic),
+    duration: parseDuration(m.duration),
+    owner: { mid: owner.mid, name: owner.name, face: owner.face },
+  };
+}
+
+function rememberView(d) {
+  const m = asMap(d);
+  const aid = toInt(m.aid);
+  if (!aid) return null;
+  const pages = asList(m.pages);
+  const firstPage = asMap(pages[0]);
+  const out = Object.assign({}, m);
+  out.aid = aid;
+  out.bvid = toStr(m.bvid);
+  out.cid = toInt(m.cid, toInt(firstPage.cid));
+  out.duration = toInt(m.duration, toInt(firstPage.duration));
+  out.owner = asMap(m.owner);
+  delete out.partial;
+  viewCache[String(aid)] = out;
+  return out;
+}
+
+async function ensureView(aid) {
+  const id = toInt(aid);
+  if (!id) throw new Error('无效的视频 ID');
+  const key = String(id);
+  const cached = viewCache[key];
+  if (cached && cached.cid) return cached;
+  const r = await getJson('/x/web-interface/view', { aid: id });
+  if (toInt(r.code) !== 0 || !r.data) {
+    throw new Error('获取视频信息失败：' + apiMessage(r));
+  }
+  const view = rememberView(r.data);
+  if (!view) throw new Error('视频信息为空');
+  return view;
+}
+
+// ---------------------------------------------------------------------------
+// B 站接口：搜索 / 详情 / 取流 / 歌词 / 视频百科
+// ---------------------------------------------------------------------------
+
+async function searchVideos(keyword, page, pageSize) {
+  const kw = toStr(keyword);
+  if (!kw) throw new Error('搜索关键词不能为空');
+  const ps = Math.max(1, Math.min(SEARCH_PAGE_MAX, toInt(pageSize, 30) || 30));
+  const pn = Math.max(1, toInt(page, 1) || 1);
+  const r = await getWbiJson('/x/web-interface/wbi/search/type', {
+    search_type: 'video',
+    keyword: kw,
+    page: pn,
+    page_size: ps,
+    order: 'totalrank',
+    platform: 'pc',
+  }, { headers: { Referer: 'https://search.bilibili.com/' } });
+  if (toInt(r.code) !== 0) throw new Error('搜索失败：' + apiMessage(r));
+  const data = asMap(r.data);
+  const raw = asList(data.result);
+  for (const item of raw) rememberSearchVideo(item);
+  return {
+    items: raw.filter((e) => toInt(asMap(e).aid) > 0),
+    total: toInt(data.numResults, raw.length),
+    pages: toInt(data.numPages, 1),
+    page: pn,
+    pageSize: ps,
+  };
+}
+
+async function searchUploaders(keyword, page, pageSize) {
+  const kw = toStr(keyword);
+  if (!kw) throw new Error('搜索关键词不能为空');
+  const ps = Math.max(1, Math.min(SEARCH_PAGE_MAX, toInt(pageSize, 30) || 30));
+  const pn = Math.max(1, toInt(page, 1) || 1);
+  const r = await getWbiJson('/x/web-interface/wbi/search/type', {
+    search_type: 'bili_user',
+    keyword: kw,
+    page: pn,
+    page_size: ps,
+  }, { headers: { Referer: 'https://search.bilibili.com/' } });
+  if (toInt(r.code) !== 0) throw new Error('搜索失败：' + apiMessage(r));
+  const data = asMap(r.data);
+  const raw = asList(data.result);
+  return {
+    items: raw,
+    total: toInt(data.numResults, raw.length),
+    pages: toInt(data.numPages, 1),
+    page: pn,
+    pageSize: ps,
+  };
+}
+
+function pickAudio(audios, br) {
+  const list = asList(audios).slice().sort((a, b) =>
+    toInt(asMap(a).bandwidth) - toInt(asMap(b).bandwidth));
+  if (!list.length) return null;
+  const want = toInt(br, 320000);
+  if (want >= 192000) return list[list.length - 1];
+  if (want >= 128000) {
+    let picked = null;
+    for (const a of list) {
+      if (toInt(asMap(a).id) === 30232) picked = a;
+    }
+    return picked || list[Math.min(1, list.length - 1)];
+  }
+  let picked = null;
+  for (const a of list) {
+    if (toInt(asMap(a).id) === 30216) picked = a;
+  }
+  return picked || list[0];
+}
+
+function audioUrl(a) {
+  const m = asMap(a);
+  return toStr(m.baseUrl, toStr(m.base_url, toStr(m.url)));
+}
+
+async function resolveStream(aid, br) {
+  const d = await ensureView(aid);
+  const r = await getJson('/x/player/playurl', {
+    bvid: d.bvid,
+    cid: d.cid,
+    fnval: 16,
+    fnver: 0,
+    fourk: 1,
+  }, { headers: { Referer: 'https://www.bilibili.com/video/' + d.bvid } });
+  if (toInt(r.code) !== 0 || !r.data) {
+    throw new Error('获取播放地址失败：' + apiMessage(r));
+  }
+  const data = asMap(r.data);
+  let url = '';
+  const dash = asMap(data.dash);
+  const audios = asList(dash.audio);
+  if (audios.length) {
+    const picked = pickAudio(audios, br);
+    url = audioUrl(picked);
+  }
+  if (!url) {
+    const dur = asList(data.durl);
+    if (dur.length) url = toStr(asMap(dur[0]).url);
+  }
+  if (!url) throw new Error('该视频没有可用的音频流（可能是充电专属或受版权限制）');
+  return {
+    url: url,
+    headers: {
+      'User-Agent': UA,
+      'Referer': 'https://www.bilibili.com/video/' + d.bvid,
+    },
+  };
+}
+
+function pickSubtitle(list) {
+  const arr = asList(list).filter((e) => toStr(asMap(e).subtitle_url));
+  if (!arr.length) return null;
+  const prefs = ['zh-CN', 'zh-Hans', 'zh-Hant', 'ai-zh', 'zh', 'en', 'ai-en'];
+  for (const p of prefs) {
+    for (const e of arr) {
+      const m = asMap(e);
+      if (toStr(m.lan) === p) return m;
+    }
+  }
+  return asMap(arr[0]);
+}
+
+async function fetchSubtitleLrc(d) {
+  const r = await getJson('/x/player/v2', { aid: d.aid, cid: d.cid });
+  if (toInt(r.code) !== 0) return '';
+  const sub = pickSubtitle(asMap(asMap(asMap(r.data).subtitle)).subtitles);
+  if (!sub) return '';
+  let url = fixUrl(sub.subtitle_url);
+  if (!url) return '';
+  const resp = await rawRequest(url, {
+    headers: { 'Referer': 'https://www.bilibili.com/video/' + d.bvid },
+  });
+  const body = asMap(parseJsonResponse(resp));
+  const rows = asList(body.body);
+  const out = [];
+  for (const e of rows) {
+    const m = asMap(e);
+    const content = toStr(m.content).replace(/\r?\n/g, ' ');
+    if (!content) continue;
+    out.push('[' + lrcTime(m.from) + ']' + content);
+  }
+  return out.join('\n');
+}
+
+function dtoVideoWiki(d) {
+  const m = asMap(d);
+  const owner = ownerOf(m);
+  const stat = asMap(m.stat);
+  const sections = [];
+  const base = [];
+  if (m.bvid) base.push('BV号：' + toStr(m.bvid));
+  if (m.tname) base.push('分区：' + toStr(m.tname));
+  if (toInt(m.duration) > 0) base.push('时长：' + fmtDuration(m.duration));
+  const pub = fmtDate(m.pubdate);
+  if (pub) base.push('发布时间：' + pub);
+  if (m.copyright !== undefined) base.push(toInt(m.copyright) === 1 ? '类型：自制' : '类型：转载');
+  if (base.length) sections.push({ title: '视频信息', values: base });
+
+  const up = ['UP主：' + owner.name];
+  if (owner.mid > 0) up.push('UID：' + owner.mid);
+  sections.push({ title: 'UP主', values: up });
+
+  const stats = [];
+  if (toInt(stat.view) > 0) stats.push('播放：' + toInt(stat.view));
+  if (toInt(stat.danmaku) > 0) stats.push('弹幕：' + toInt(stat.danmaku));
+  if (toInt(stat.like) > 0) stats.push('点赞：' + toInt(stat.like));
+  if (toInt(stat.coin) > 0) stats.push('投币：' + toInt(stat.coin));
+  if (toInt(stat.favorite) > 0) stats.push('收藏：' + toInt(stat.favorite));
+  if (toInt(stat.share) > 0) stats.push('分享：' + toInt(stat.share));
+  if (stats.length) sections.push({ title: '数据', values: stats });
+
+  const descLines = toStr(m.desc).split(/\r?\n/)
+    .map((s) => s.trim()).filter((s) => s.length > 0).slice(0, 8);
+  if (descLines.length) sections.push({ title: '简介', values: descLines });
+  return { title: 'B站视频百科', sections: sections };
+}
+
+// ---------------------------------------------------------------------------
+// 发现 / 排行 / 榜单（使用固定伪歌单，不依赖账号）
+// ---------------------------------------------------------------------------
+
+const PSEUDO_PLAYLISTS = [
+  { id: 20001, name: '音乐区排行', coverUrl: RANK_ICON, trackCount: 0, creatorName: '哔哩哔哩', subscribed: true },
+  { id: 20002, name: '全站排行', coverUrl: RANK_ICON, trackCount: 0, creatorName: '哔哩哔哩', subscribed: true },
+  { id: 20003, name: '入站必刷', coverUrl: HISTORY_ICON, trackCount: 0, creatorName: '哔哩哔哩', subscribed: true },
+  { id: 20004, name: '每周必看', coverUrl: WEEKLY_ICON, trackCount: 0, creatorName: '哔哩哔哩', subscribed: true },
+];
+
+const CHARTS = [
+  { rid: 3, name: '音乐榜' },
+  { rid: 0, name: '全站榜' },
+  { rid: 119, name: '鬼畜榜' },
+  { rid: 129, name: '舞蹈榜' },
+  { rid: 168, name: '国创相关' },
+  { rid: 4, name: '游戏榜' },
+  { rid: 36, name: '知识榜' },
+  { rid: 5, name: '娱乐榜' },
+  { rid: 181, name: '影视榜' },
+];
+
+function dtoPseudoPlaylist(p) {
+  const m = asMap(p);
+  return {
+    id: toInt(m.id),
+    name: toStr(m.name, '榜单'),
+    coverUrl: fixUrl(m.coverUrl),
+    trackCount: toInt(m.trackCount, 0),
+    creatorName: toStr(m.creatorName, '哔哩哔哩'),
+    subscribed: true,
+  };
+}
+
+async function fetchRanking(rid, type) {
+  const r = await getJson('/x/web-interface/ranking/v2', {
+    rid: toInt(rid),
+    type: toStr(type, 'all') || 'all',
+  });
+  if (toInt(r.code) !== 0 || !r.data) throw new Error('榜单加载失败：' + apiMessage(r));
+  return asList(asMap(r.data).list).map(dtoTrackFromRawVideo);
+}
+
+async function fetchPopular(page, pageSize) {
+  const r = await getJson('/x/web-interface/popular', {
+    pn: Math.max(1, toInt(page, 1)),
+    ps: Math.max(1, Math.min(50, toInt(pageSize, 20) || 20)),
+  });
+  if (toInt(r.code) !== 0 || !r.data) throw new Error('热门加载失败：' + apiMessage(r));
+  return asList(asMap(r.data).list).map(dtoTrackFromRawVideo);
+}
+
+async function fetchPrecious() {
+  const r = await getJson('/x/web-interface/popular/precious', { page_size: 50, page: 1 });
+  if (toInt(r.code) !== 0 || !r.data) throw new Error('入站必刷加载失败：' + apiMessage(r));
+  return asList(asMap(r.data).list).map(dtoTrackFromRawVideo);
+}
+
+async function fetchWeekly() {
+  const listRes = await getJson('/x/web-interface/popular/series/list');
+  if (toInt(listRes.code) !== 0) throw new Error('每周必看加载失败：' + apiMessage(listRes));
+  const first = asMap(asList(asMap(listRes.data).list)[0]);
+  const number = toInt(first.number);
+  if (!number) throw new Error('暂时没有每周必看列表');
+  const one = await getJson('/x/web-interface/popular/series/one', { number: number });
+  if (toInt(one.code) !== 0 || !one.data) throw new Error('每周必看加载失败：' + apiMessage(one));
+  return asList(asMap(one.data).list).map(dtoTrackFromRawVideo);
+}
+
+async function pseudoPlaylistDetail(id) {
+  const pid = toInt(id);
+  if (pid === 20001) {
+    return { playlist: PSEUDO_PLAYLISTS[0], tracks: await fetchRanking(3, 'all') };
+  }
+  if (pid === 20002) {
+    return { playlist: PSEUDO_PLAYLISTS[1], tracks: await fetchRanking(0, 'all') };
+  }
+  if (pid === 20003) {
+    return { playlist: PSEUDO_PLAYLISTS[2], tracks: await fetchPrecious() };
+  }
+  if (pid === 20004) {
+    return { playlist: PSEUDO_PLAYLISTS[3], tracks: await fetchWeekly() };
+  }
+  if (pid >= 30000 && pid < 40000) {
+    const rid = pid - 30000;
+    let chart = null;
+    for (const c of CHARTS) if (toInt(c.rid) === rid) chart = c;
+    if (!chart) throw new Error('未知榜单');
+    const info = {
+      id: pid,
+      name: chart.name,
+      coverUrl: RANK_ICON,
+      trackCount: 0,
+      creatorName: '哔哩哔哩',
+      subscribed: true,
+    };
+    return { playlist: info, tracks: await fetchRanking(rid, 'all') };
+  }
+  throw new Error('B站插件首版暂未开放收藏夹歌单');
+}
+
+// ---------------------------------------------------------------------------
+// UP 主（映射到 artist.*）
+// ---------------------------------------------------------------------------
+
+async function fetchUserCard(mid) {
+  const id = toInt(mid);
+  if (!id) throw new Error('无效的 UP 主 ID');
+  const r = await getJson('/x/web-interface/card', { mid: id });
+  if (toInt(r.code) !== 0 || !r.data) throw new Error('获取 UP 主信息失败：' + apiMessage(r));
+  return asMap(r.data);
+}
+
+async function searchArtistVideos(mid, offset, limit) {
+  const id = toInt(mid);
+  const ps = 50;
+  let name = artistNameCache[String(id)] || '';
+  if (!name) {
+    const data = await fetchUserCard(id);
+    name = toStr(asMap(data.card).name);
+    if (name) artistNameCache[String(id)] = name;
+  }
+  if (!name) throw new Error('未找到该 UP 主');
+  const pn = Math.floor(Math.max(0, toInt(offset)) / ps) + 1;
+  const sr = await searchVideos(name, pn, ps);
+  const matched = [];
+  for (const raw of sr.items) {
+    const m = asMap(raw);
+    if (toInt(m.mid) === id) matched.push(dtoTrackFromSearch(m));
+  }
+  const items = matched.length ? matched : (pn === 1 ? sr.items.slice(0, ps).map((e) => dtoTrackFromSearch(e)) : []);
+  return {
+    items: items,
+    total: sr.total,
+    hasMore: pn < sr.pages && items.length > 0,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 评论（只读；首版不开放发表与撤回）
+// ---------------------------------------------------------------------------
+
+function dtoComment(raw) {
+  const m = asMap(raw);
+  const member = asMap(m.member);
+  const content = asMap(m.content);
+  const replyControl = asMap(m.reply_control);
+  return {
+    commentId: toStr(m.rpid_str, toStr(m.rpid)),
+    userId: toInt(member.mid, toInt(m.mid)),
+    nickname: toStr(member.uname, '匿名用户'),
+    avatarUrl: fixUrl(member.avatar),
+    content: toStr(content.message),
+    ipLocation: toStr(replyControl.location),
+    likedCount: toInt(m.like),
+    timeMs: toInt(m.ctime) * 1000,
+  };
+}
+
+async function fetchComments(aid, limit, offset) {
+  const id = toInt(aid);
+  const wbi = await getWbiJson('/x/v2/reply/wbi/main', {
+    oid: id,
+    type: 1,
+    mode: 3,
+    plat: 1,
+    web_location: 1315875,
+    pagination_str: JSON.stringify({ offset: '' }),
+  });
+  if (toInt(wbi.code) !== 0) throw new Error('评论加载失败：' + apiMessage(wbi));
+  const data = asMap(wbi.data);
+  const hot = asList(data.top_replies).map(dtoComment);
+  const items = asList(data.replies).map(dtoComment);
+  const allCount = toInt(asMap(data.cursor).all_count, items.length);
+  return { hot: hot, items: items, total: allCount };
+}
+
+// ---------------------------------------------------------------------------
+// 协议 v1 分发
+// ---------------------------------------------------------------------------
+
+const CAPABILITIES = [
+  'search', 'track', 'stream', 'lyric', 'recommend', 'artist', 'chart',
+  'user', 'wiki',
+];
+
+function pageResult(items, total, offset, limit, hasMore) {
+  const m = hasMore === undefined ? (total > 0 ? offset + items.length < total : items.length >= limit) : hasMore;
+  return { items: items, total: total, hasMore: !!m };
+}
+
+async function dispatch(method, p) {
+  p = asMap(p);
+  const i = (k, d) => p[k] !== undefined && p[k] !== null ? toInt(p[k], d || 0) : (d || 0);
+  const s = (k, d) => p[k] !== undefined && p[k] !== null ? String(p[k]) : (d || '');
+  const ints = (k) => Array.isArray(p[k]) ? p[k].map((e) => toInt(e)).filter((e) => e > 0) : [];
+
+  switch (method) {
+    case 'handshake':
+      return {
+        protocol: 1,
+        plugin: { id: 'bilibili', name: '哔哩哔哩', version: PLUGIN_VERSION },
+        capabilities: CAPABILITIES,
+      };
+    case 'shutdown':
+      return { ok: true };
+
+    // ---------------- 搜索 ----------------
+    case 'search.tracks': {
+      const limit = Math.max(1, Math.min(SEARCH_PAGE_MAX, i('limit', 30) || 30));
+      const offset = Math.max(0, i('offset'));
+      const pn = Math.floor(offset / limit) + 1;
+      const sr = await searchVideos(s('q'), pn, limit);
+      const items = sr.items.slice(0, limit).map((e) => dtoTrackFromSearch(e));
+      return pageResult(items, sr.total, offset, limit, pn < sr.pages && items.length > 0);
+    }
+    case 'search.artists': {
+      const limit = Math.max(1, Math.min(SEARCH_PAGE_MAX, i('limit', 30) || 30));
+      const offset = Math.max(0, i('offset'));
+      const pn = Math.floor(offset / limit) + 1;
+      const sr = await searchUploaders(s('q'), pn, limit);
+      const items = sr.items.slice(0, limit).map((raw) => {
+        const m = asMap(raw);
+        return {
+          id: toInt(m.mid),
+          name: toStr(m.uname, '未知UP主'),
+          avatarUrl: fixUrl(m.upic),
+          briefDesc: toStr(m.usign),
+          albumCount: 0,
+          mvCount: 0,
+        };
+      }).filter((e) => e.id > 0);
+      return pageResult(items, sr.total, offset, limit, pn < sr.pages && items.length > 0);
+    }
+    case 'search.users':
+      return { items: [], total: 0, hasMore: false };
+    case 'search.playlists':
+      return { items: [], total: 0, hasMore: false };
+    case 'search.podcastShows':
+      return { items: [], total: 0, hasMore: false };
+
+    // ---------------- 曲目 ----------------
+    case 'track.detail': {
+      const out = [];
+      for (const id of ints('ids')) {
+        try {
+          const d = await ensureView(id);
+          out.push(dtoTrackFromView(d));
+        } catch (e) {
+          hostLog('track.detail 失败 ' + id + '：' + (e && e.message ? e.message : e));
+        }
+      }
+      return out;
+    }
+    case 'stream.resolve': {
+      const br = Math.max(1, i('br', 320000));
+      const out = {};
+      for (const id of ints('ids')) {
+        try {
+          const st = await resolveStream(id, br);
+          out[String(id)] = st;
+        } catch (e) {
+          hostLog('stream.resolve 失败 ' + id + '：' + (e && e.message ? e.message : e));
+        }
+      }
+      return out;
+    }
+    case 'lyric.get': {
+      const d = await ensureView(i('id'));
+      const lrc = await fetchSubtitleLrc(d);
+      return { lrc: lrc, translated: '', romaji: '' };
+    }
+    case 'track.wiki': {
+      const d = await ensureView(i('id'));
+      return dtoVideoWiki(d);
+    }
+    case 'mv.detail':
+      throw new Error('B站插件把每条视频作为曲目播放，不提供独立 MV 解析');
+
+    // ---------------- 发现 / 歌单 / 榜单 ----------------
+    case 'recommend.daily':
+      return await fetchPopular(1, 20);
+    case 'recommend.fm': {
+      const pn = 1 + (Math.floor(Date.now() / 60000) % 3);
+      return await fetchPopular(pn, 20);
+    }
+    case 'recommend.playlists':
+    case 'playlist.hot':
+      return PSEUDO_PLAYLISTS.map(dtoPseudoPlaylist);
+    case 'charts.list':
+      return CHARTS.map((c) => ({
+        playlist: {
+          id: 30000 + toInt(c.rid),
+          name: c.name,
+          coverUrl: RANK_ICON,
+          trackCount: 0,
+          creatorName: '哔哩哔哩',
+          subscribed: true,
+        },
+        updateFrequency: '每日更新',
+      }));
+    case 'playlist.get': {
+      const detail = await pseudoPlaylistDetail(i('id'));
+      return { info: dtoPseudoPlaylist(detail.playlist), tracks: detail.tracks };
+    }
+    case 'playlist.user':
+      return [];
+    case 'playlist.likedIds':
+      return [];
+    case 'playlist.create':
+      throw new Error('B站插件首版暂不支持新建歌单');
+    case 'playlist.tracks':
+    case 'playlist.update':
+    case 'playlist.delete':
+    case 'playlist.reorder':
+    case 'playlist.subscribe':
+      throw new Error('B站插件首版暂不支持歌单管理');
+    case 'like.set':
+      throw new Error('B站插件首版暂不支持收藏歌曲');
+
+    // ---------------- UP 主 ----------------
+    case 'artist.detail': {
+      const mid = i('id');
+      const data = await fetchUserCard(mid);
+      const card = asMap(data.card);
+      const name = toStr(card.name, '未知UP主');
+      artistNameCache[String(mid)] = name;
+      const artist = {
+        id: toInt(card.mid, mid),
+        name: name,
+        avatarUrl: fixUrl(card.face),
+        briefDesc: toStr(card.sign),
+        albumCount: 0,
+        mvCount: 0,
+      };
+      let hotSongs = [];
+      try {
+        const sr = await searchVideos(name, 1, 30);
+        const matched = [];
+        for (const raw of sr.items) {
+          if (toInt(asMap(raw).mid) === mid) matched.push(dtoTrackFromSearch(raw));
+        }
+        const list = matched.length ? matched : sr.items.slice(0, 20).map((e) => dtoTrackFromSearch(e));
+        hotSongs = list.slice(0, 20);
+      } catch (e) {
+        hostLog('UP 主热门视频失败：' + (e && e.message ? e.message : e));
+      }
+      return { artist: artist, hotSongs: hotSongs };
+    }
+    case 'artist.songs': {
+      const r = await searchArtistVideos(i('id'), i('offset'), i('limit', 50));
+      return pageResult(r.items, r.total, i('offset'), 50, r.hasMore);
+    }
+
+    // ---------------- 账号（首版只读匿名态） ----------------
+    case 'auth.state':
+      return { hasSession: false, loggedIn: false };
+    case 'auth.account':
+      return { loggedIn: false };
+    case 'auth.qr.create':
+      throw new Error('B站插件首版暂未开放账号登录，可直接搜索并播放');
+    case 'auth.qr.poll':
+      return { status: 'failed', message: 'B站插件首版暂未开放账号登录' };
+    case 'auth.login.cookie':
+      throw new Error('B站插件首版暂未开放账号登录，可直接搜索并播放');
+    case 'auth.login.phone':
+    case 'auth.login.sms':
+    case 'auth.sms.send':
+      throw new Error('B站插件首版暂未开放账号登录，可直接搜索并播放');
+    case 'auth.logout':
+      return { ok: true };
+    case 'user.detail': {
+      const data = await fetchUserCard(i('uid'));
+      const card = asMap(data.card);
+      return {
+        userId: toInt(card.mid, i('uid')),
+        nickname: toStr(card.name),
+        avatarUrl: fixUrl(card.face),
+        signature: toStr(card.sign),
+        follows: toInt(card.attention),
+        followeds: toInt(card.fans, toInt(data.follower)),
+        eventCount: 0,
+        listenSongs: 0,
+        birthdayMs: 0,
+        province: 0,
+        city: 0,
+        recentSongs: [],
+      };
+    }
+    case 'user.level': {
+      let level = 0;
+      try {
+        const nav = await getJson('/x/web-interface/nav');
+        const info = asMap(asMap(nav.data).level_info);
+        level = toInt(info.current_level);
+      } catch (_) {}
+      return { level: level, progress: 0, listenSongs: 0, nextPlayCount: 0 };
+    }
+    case 'user.follows':
+      return [];
+    case 'user.subscribedArtists':
+    case 'user.subscribedAlbums':
+      return [];
+
+    // ---------------- 评论 ----------------
+    case 'comments.get': {
+      const r = await fetchComments(i('id'), i('limit', 20), i('offset'));
+      return r;
+    }
+    case 'comments.add':
+    case 'comments.delete':
+      throw new Error('B站插件首版暂不支持发表或撤回评论');
+
+    // ---------------- 播客 / 专辑（无对应模型，返回空） ----------------
+    case 'recommendPodcasts':
+    case 'podcast.recommend':
+    case 'podcast.episodes':
+    case 'podcast.subscribed':
+    case 'podcast.recentVoices':
+      return [];
+    case 'album.detail':
+      throw new Error('B站插件暂不支持专辑详情');
+    case 'fm.trash':
+      return { ok: true };
+  }
+  const err = new Error('method not found: ' + method);
+  err.code = -32601;
+  throw err;
+}
+
+loadState();
+
+module.exports = { dispatch };
