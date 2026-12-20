@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - 'plugins/bilibili/plugin.js'
+      - 'assets/**'
       - '.github/workflows/release-bilibili.yml'
   workflow_dispatch:
 
@@ -61,4 +62,23 @@ jobs:
               --title "哔哩哔哩插件 ${{ steps.ver.outputs.version }}" \
               "${pre[@]}" \
               --notes "自动发布自 main@${GITHUB_SHA}。SHA256: \`$sha\`"
+          fi
+
+      - name: Publish music chart cover asset (fixed tag Pre-release)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 音乐榜封面 rank_cover.jpg（1024×1024）：发布到固定 tag `bilibili-cover` 的 Pre-release。
+          # pre-release 不影响 Latest；tag 不是 `bilibili-v<版本>` 形状，宿主插件更新也会跳过它。
+          cover_tag="bilibili-cover"
+          if gh release view "$cover_tag" >/dev/null 2>&1; then
+            gh release upload "$cover_tag" assets/rank_cover.jpg --clobber
+            gh release edit "$cover_tag" --prerelease >/dev/null
+          else
+            gh release create "$cover_tag" assets/rank_cover.jpg \
+              --prerelease \
+              --title "音乐榜封面（静态资源）" \
+              --notes "音乐榜详情页封面 rank_cover.jpg（1024×1024，自绘）。固定 tag 的 Pre-release，供插件 RANK_ICON 引用，不参与插件版本更新。"
           fi

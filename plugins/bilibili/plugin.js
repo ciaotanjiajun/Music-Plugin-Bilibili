@@ -1,7 +1,7 @@
 /**
  * @id bilibili
  * @name 哔哩哔哩
- * @version 2026.12.20.5
+ * @version 2026.12.20.6
  * @description 哔哩哔哩 | B站在线源 | 纯 JavaScript 插件「统一协议 v1」| Windows / Android 共用同一份脚本
  * @author ciaotanjiajun
  * @capabilities search,track,stream,lyric,recommend,recommend.public,artist,chart,user,wiki,auth,auth.qr,auth.cookie
@@ -11,7 +11,7 @@
 // 插件版本号单一来源：头部的 @version 与 handshake 返回值都从 PLUGIN_VERSION 取。
 // 口径与主程序一致：正式版 YYYY.MM.DD（只有日期，发普通 GitHub Release）；
 // 测试/debug 版 YYYY.MM.DD.N（日期后加 .N，发 Pre-release）。
-const PLUGIN_VERSION = '2026.12.20.5';
+const PLUGIN_VERSION = '2026.12.20.6';
 
 const API_HOST = 'https://api.bilibili.com';
 const PASSPORT_HOST = 'https://passport.bilibili.com';
@@ -35,7 +35,10 @@ const WBI_INDEX = [
 ];
 const WBI_TTL_MS = 8 * 60 * 60 * 1000;
 const SEARCH_PAGE_MAX = 50;
-const RANK_ICON = 'https://s1.hdslb.com/bfs/static/jinkela/popular/assets/icon_rank.png';
+// 音乐榜封面：仓库自绘 1024×1024 图标（assets/rank_cover.jpg），由 workflow 发布到固定 tag
+// `bilibili-cover` 的 Pre-release 资产。pre-release 不影响 Latest；tag 不是 `bilibili-v<版本>`
+// 也不会被宿主当成插件更新。旧图 icon_rank.png 只有 72×72，在 110dp 封面放大发虚，已弃用。
+const RANK_ICON = 'https://github.com/ciaotanjiajun/Music-Plugin-Bilibili/releases/download/bilibili-cover/rank_cover.jpg';
 // B 站音乐主分区 tid，搜索只取音乐区，避免全站视频混入曲库。
 const MUSIC_TID = 3;
 // 音乐区全部分区：旧编号 tid（主分区 3 + 子分区）与 v2 编号 tid_v2（主分区 1003 + 子分区 2016–2027）。
@@ -143,6 +146,9 @@ function md5hex(str) {
 
 function hostLog(msg) {
   try { musicHost.log('[bili] ' + msg); } catch (_) {}
+}
+function msgOf(e) {
+  return e && e.message ? String(e.message) : String(e);
 }
 
 async function httpRequest(opts) {
@@ -606,15 +612,58 @@ function rememberView(d) {
   return out;
 }
 
+function videoReferer(d) {
+  const m = asMap(d);
+  return 'https://www.bilibili.com/video/' + (toStr(m.bvid) || ('av' + toInt(m.aid)));
+}
+
+function isGoneCode(code) {
+  return code === -404 || code === 62002 || code === 62004 || code === 62012;
+}
+
+function viewErrorMessage(r) {
+  const code = toInt(r && r.code, -1);
+  if (isGoneCode(code)) return '该视频不可见（可能已失效、审核中或仅 UP 主可见）';
+  return '获取视频信息失败：' + apiMessage(r);
+}
+
+// 无签名 view（带 buvid Cookie 即可）优先：不依赖 WBI 签名，避开 WBI 接口的 -352 风控。
+// 返回 null 表示网络/风控类失败、需要回退 WBI；稿件确实不存在（62002 等）直接抛明确文案。
+async function fetchViewUnsigned(aid) {
+  await ensureBuvid();
+  let r;
+  try {
+    r = await ensureRequest(API_HOST + '/x/web-interface/view?aid=' + encodeURIComponent(String(aid)), {});
+  } catch (e) {
+    hostLog('view 无签名接口失败：' + msgOf(e));
+    return null;
+  }
+  if (toInt(r.code) === 0 && r.data) return rememberView(r.data);
+  if (isGoneCode(toInt(r.code, -1))) {
+    const err = new Error(viewErrorMessage(r));
+    err.code = toInt(r.code, -1);
+    throw err;
+  }
+  hostLog('view 无签名接口返回 code=' + toInt(r.code, -1) + ' ' + apiMessage(r));
+  return null;
+}
+
 async function ensureView(aid) {
   const id = toInt(aid);
   if (!id) throw new Error('无效的视频 ID');
   const key = String(id);
   const cached = viewCache[key];
   if (cached && cached.cid) return cached;
+  try {
+    const v = await fetchViewUnsigned(id);
+    if (v && v.cid) return v;
+  } catch (e) {
+    if (isGoneCode(toInt(e && e.code, 0))) throw e;
+    hostLog('view 无签名接口异常，回退 WBI：' + msgOf(e));
+  }
   const r = await getWbiJson('/x/web-interface/wbi/view', { aid: id });
   if (toInt(r.code) !== 0 || !r.data) {
-    throw new Error('获取视频信息失败：' + apiMessage(r));
+    throw new Error(viewErrorMessage(r));
   }
   const view = rememberView(r.data);
   if (!view) throw new Error('视频信息为空');
@@ -694,41 +743,134 @@ function pickAudio(audios, br) {
   return picked || list[0];
 }
 
-function audioUrl(a) {
+// 同一音轨的候选地址：baseUrl / base_url / url 在前，backupUrl / backup_url 在后；
+// 域名优先级：B 站自有 CDN（bilivideo / hdslb）> 其他 > Akamai 镜像（部分网络出口不可达）。
+function audioCandidateUrls(a) {
   const m = asMap(a);
-  return toStr(m.baseUrl, toStr(m.base_url, toStr(m.url)));
+  const raw = [];
+  const push = (u) => {
+    const s = fixUrl(u);
+    if (s && raw.indexOf(s) < 0) raw.push(s);
+  };
+  push(m.baseUrl);
+  push(m.base_url);
+  push(m.url);
+  for (const u of asList(m.backupUrl)) push(u);
+  for (const u of asList(m.backup_url)) push(u);
+  const rank = (u) => {
+    const host = u.replace(/^https?:\/\//, '').split('/')[0].toLowerCase();
+    if (host.indexOf('akamaized.net') >= 0) return 2;
+    if (host.indexOf('bilivideo.com') >= 0 || host.indexOf('hdslb.com') >= 0) return 0;
+    return 1;
+  };
+  return raw.slice().sort((x, y) => rank(x) - rank(y));
+}
+
+// 稿件本身不可播的情况先给明确文案（充电专属 / 付费），不要等到没有音轨才报模糊错误。
+function assertPlayable(d) {
+  const m = asMap(d);
+  if (m.is_upower_exclusive === true) {
+    throw new Error('该视频为充电专属视频，需给 UP 主充电后才能观看');
+  }
+  const rights = asMap(m.rights);
+  if (toInt(rights.pay) === 1) {
+    throw new Error('该视频为付费内容，暂不支持播放');
+  }
+}
+
+function playUrlError(r) {
+  const code = toInt(r && r.code, -1);
+  const msg = toStr(r && r.message, toStr(r && r.msg));
+  const err = new Error('');
+  err.code = code;
+  if (code === -10403) {
+    err.message = '该视频受地区限制，无法播放';
+    err.fatal = true;
+  } else if (code === 87007 || code === 87008) {
+    err.message = '该视频为充电专属视频，需给 UP 主充电后才能观看';
+    err.fatal = true;
+  } else if (isGoneCode(code)) {
+    err.message = '该视频不可见或已下架，无法播放';
+    err.fatal = true;
+  } else if (code === -352 || code === -412) {
+    err.message = '哔哩哔哩风控校验失败，请稍后重试';
+  } else {
+    err.message = '获取播放地址失败：' + (msg || ('错误码 ' + code));
+  }
+  return err;
+}
+
+// 取 playurl：① 无签名 `/x/player/playurl`（不依赖 WBI、避开 -352）→ ② 回退 WBI playurl。
+// html5=true 时用 `platform=html5`（返回 durl 整段 mp4，给没有 DASH 分轨的老视频兜底）。
+async function fetchPlayUrlData(d, html5) {
+  const params = { cid: toInt(d.cid), fnval: 16, fnver: 0, fourk: 1 };
+  if (toStr(d.bvid)) params.bvid = toStr(d.bvid);
+  else params.avid = toInt(d.aid);
+  if (html5) {
+    delete params.fnval;
+    delete params.fnver;
+    delete params.fourk;
+    params.platform = 'html5';
+    params.high_quality = 1;
+  }
+  const headers = { Referer: videoReferer(d) };
+  const attempt = async (fn, label) => {
+    try {
+      const r = await fn();
+      if (toInt(r.code) === 0 && r.data) return { ok: r };
+      const err = playUrlError(r);
+      hostLog(label + ' 返回 code=' + toInt(r.code, -1) + ' ' + apiMessage(r));
+      return { err: err };
+    } catch (e) {
+      hostLog(label + ' 失败：' + msgOf(e));
+      return { err: e };
+    }
+  };
+  let res = await attempt(() => getJson('/x/player/playurl', params, { headers: headers }), 'playurl 无签名');
+  if (res.ok) return res.ok;
+  if (res.err && res.err.fatal) throw res.err;
+  let lastErr = res.err;
+  if (!html5) {
+    res = await attempt(() => getWbiJson('/x/player/wbi/playurl', params, { headers: headers }), 'playurl WBI');
+    if (res.ok) return res.ok;
+    if (res.err && res.err.fatal) throw res.err;
+    if (res.err) lastErr = res.err;
+  }
+  throw lastErr || new Error('获取播放地址失败');
 }
 
 async function resolveStream(aid, br) {
   const d = await ensureView(aid);
-  const r = await getWbiJson('/x/player/wbi/playurl', {
-    bvid: d.bvid,
-    cid: d.cid,
-    fnval: 16,
-    fnver: 0,
-    fourk: 1,
-  }, { headers: { Referer: 'https://www.bilibili.com/video/' + d.bvid } });
-  if (toInt(r.code) !== 0 || !r.data) {
-    throw new Error('获取播放地址失败：' + apiMessage(r));
-  }
+  assertPlayable(d);
+  const r = await fetchPlayUrlData(d, false);
   const data = asMap(r.data);
-  let url = '';
   const dash = asMap(data.dash);
   const audios = asList(dash.audio);
+  let url = '';
   if (audios.length) {
-    const picked = pickAudio(audios, br);
-    url = audioUrl(picked);
+    const cands = audioCandidateUrls(pickAudio(audios, br));
+    if (cands.length) url = cands[0];
   }
   if (!url) {
     const dur = asList(data.durl);
-    if (dur.length) url = toStr(asMap(dur[0]).url);
+    if (dur.length) url = fixUrl(toStr(asMap(dur[0]).url));
   }
-  if (!url) throw new Error('该视频没有可用的音频流 | 可能是充电专属或受版权限制');
+  if (!url) {
+    // 没有 DASH 音轨（老稿件 / 分轨缺失）：再用 html5 playurl 的 durl 整段 mp4 兜底一次。
+    try {
+      const r2 = await fetchPlayUrlData(d, true);
+      const dur2 = asList(asMap(r2.data).durl);
+      if (dur2.length) url = fixUrl(toStr(asMap(dur2[0]).url));
+    } catch (e) {
+      hostLog('html5 playurl 兜底失败：' + msgOf(e));
+    }
+  }
+  if (!url) throw new Error('该视频没有可用的音频流 | 可能受版权限制、需要大会员或充电专属');
   return {
     url: url,
     headers: {
       'User-Agent': UA,
-      'Referer': 'https://www.bilibili.com/video/' + d.bvid,
+      'Referer': videoReferer(d),
     },
   };
 }
@@ -736,36 +878,64 @@ async function resolveStream(aid, br) {
 function pickSubtitle(list) {
   const arr = asList(list).filter((e) => toStr(asMap(e).subtitle_url));
   if (!arr.length) return null;
-  const prefs = ['zh-CN', 'zh-Hans', 'zh-Hant', 'ai-zh', 'zh', 'en', 'ai-en'];
+  // B 站字幕语言码大小写不固定（zh-CN / zh-Hans / zh-Hant / ai-zh / ai-en / en-US …），统一按小写比对。
+  // 优先人工 CC（简体 → 繁体），其次 AI 字幕（ai-zh → ai-en），最后英文与其他。
+  const prefs = ['zh-cn', 'zh-hans', 'ai-zh', 'zh-hant', 'zh-tw', 'zh-hk', 'zh', 'en-us', 'ai-en', 'en'];
   for (const p of prefs) {
     for (const e of arr) {
       const m = asMap(e);
-      if (toStr(m.lan) === p) return m;
+      if (toStr(m.lan).toLowerCase() === p) return m;
     }
   }
   return asMap(arr[0]);
 }
 
-async function fetchSubtitleLrc(d) {
-  const r = await getJson('/x/player/v2', { aid: d.aid, cid: d.cid });
-  if (toInt(r.code) !== 0) return '';
-  const sub = pickSubtitle(asMap(asMap(asMap(r.data).subtitle)).subtitles);
-  if (!sub) return '';
-  let url = fixUrl(sub.subtitle_url);
-  if (!url) return '';
-  const resp = await rawRequest(url, {
-    headers: { 'Referer': 'https://www.bilibili.com/video/' + d.bvid },
-  });
-  const body = asMap(parseJsonResponse(resp));
-  const rows = asList(body.body);
-  const out = [];
-  for (const e of rows) {
-    const m = asMap(e);
-    const content = toStr(m.content).replace(/\r?\n/g, ' ');
-    if (!content) continue;
-    out.push('[' + lrcTime(m.from) + ']' + content);
+// 取字幕歌词：返回 { lrc, message }。message 非空表示「没有拿到字幕」的明确原因（写日志 + 随返回值带给宿主）。
+async function fetchSubtitleInfo(d) {
+  let r;
+  try {
+    r = await getJson('/x/player/v2', { aid: d.aid, cid: d.cid }, { headers: { Referer: videoReferer(d) } });
+  } catch (e) {
+    return { lrc: '', message: '字幕获取失败：' + msgOf(e) };
   }
-  return out.join('\n');
+  if (toInt(r.code) !== 0) {
+    return { lrc: '', message: '字幕获取失败：' + apiMessage(r) };
+  }
+  const data = asMap(r.data);
+  const subRoot = asMap(data.subtitle);
+  const subs = asList(subRoot.subtitles);
+  const needLogin = data.need_login_subtitle === true || subRoot.need_login_subtitle === true;
+  const sub = pickSubtitle(subs);
+  if (!sub) {
+    if (!hasLoginCookie() && (needLogin || subs.length === 0)) {
+      return {
+        lrc: '',
+        message: needLogin
+          ? '该视频的字幕需要登录后查看 | 请先登录哔哩哔哩账号'
+          : '该视频没有字幕 | 未登录时 B 站也不下发字幕列表，登录后可获取 CC / AI 字幕',
+      };
+    }
+    return { lrc: '', message: '该视频没有字幕' };
+  }
+  const url = fixUrl(sub.subtitle_url);
+  if (!url) return { lrc: '', message: '该视频没有字幕' };
+  try {
+    const resp = await rawRequest(url, { headers: { Referer: videoReferer(d) } });
+    const body = asMap(parseJsonResponse(resp));
+    const rows = asList(body.body);
+    const out = [];
+    for (const e of rows) {
+      const m = asMap(e);
+      const content = toStr(m.content).replace(/\r?\n/g, ' ');
+      if (!content) continue;
+      out.push('[' + lrcTime(m.from) + ']' + content);
+    }
+    if (!out.length) return { lrc: '', message: '该视频的字幕内容为空' };
+    hostLog('字幕命中：' + toStr(sub.lan) + (sub.lan_doc ? '（' + toStr(sub.lan_doc) + '）' : '') + '，' + out.length + ' 行');
+    return { lrc: out.join('\n'), message: '' };
+  } catch (e) {
+    return { lrc: '', message: '字幕下载失败：' + msgOf(e) };
+  }
 }
 
 function dtoVideoWiki(d) {
@@ -821,13 +991,39 @@ function dtoPseudoPlaylist(p) {
   };
 }
 
+// 旧版分区榜（无签名、带 buvid Cookie）：只在 WBI 音乐榜失败时兜底，避免榜单页整页报错。
+async function fetchRankingFallback(rid) {
+  for (const day of [3, 1]) {
+    try {
+      const r = await getJson('/x/web-interface/ranking/region', { rid: toInt(rid), day: day });
+      const arr = Array.isArray(r.data) ? r.data : [];
+      if (toInt(r.code) === 0 && arr.length) {
+        hostLog('旧版分区榜回退成功（day=' + day + '，' + arr.length + ' 条）');
+        return arr.map((e) => dtoTrackFromSearch(e));
+      }
+    } catch (e) {
+      hostLog('旧版分区榜回退失败（day=' + day + '）：' + msgOf(e));
+    }
+  }
+  return [];
+}
+
 async function fetchRanking(rid, type) {
-  const r = await getWbiJson('/x/web-interface/ranking/v2', {
-    rid: toInt(rid),
-    type: toStr(type, 'all') || 'all',
-  });
-  if (toInt(r.code) !== 0 || !r.data) throw new Error('榜单加载失败：' + apiMessage(r));
-  return asList(asMap(r.data).list).map(dtoTrackFromRawVideo);
+  try {
+    const r = await getWbiJson('/x/web-interface/ranking/v2', {
+      rid: toInt(rid),
+      type: toStr(type, 'all') || 'all',
+    });
+    if (toInt(r.code) !== 0 || !r.data) throw new Error('榜单加载失败：' + apiMessage(r));
+    const list = asList(asMap(r.data).list).map(dtoTrackFromRawVideo);
+    if (list.length) return list;
+    hostLog('WBI 音乐榜返回空列表，改用旧版分区榜回退');
+  } catch (e) {
+    hostLog('WBI 音乐榜失败，改用旧版分区榜回退：' + msgOf(e));
+  }
+  const fallback = await fetchRankingFallback(rid);
+  if (fallback.length) return fallback;
+  throw new Error('榜单加载失败：哔哩哔哩接口暂时不可用，请稍后重试');
 }
 
 function dtoTrackFromRcmd(v) {
@@ -969,15 +1165,16 @@ async function pseudoPlaylistDetail(id) {
     let chart = null;
     for (const c of CHARTS) if (toInt(c.rid) === rid) chart = c;
     if (!chart) throw new Error('未知榜单');
+    const tracks = await fetchRanking(rid, 'all');
     const info = {
       id: pid,
       name: chart.name,
       coverUrl: RANK_ICON,
-      trackCount: 0,
+      trackCount: tracks.length,
       creatorName: '哔哩哔哩',
       subscribed: true,
     };
-    return { playlist: info, tracks: await fetchRanking(rid, 'all') };
+    return { playlist: info, tracks: tracks };
   }
   throw new Error('未知歌单');
 }
@@ -1253,21 +1450,27 @@ async function dispatch(method, p) {
     }
     case 'stream.resolve': {
       const br = Math.max(1, i('br', 320000));
+      const ids = ints('ids');
       const out = {};
-      for (const id of ints('ids')) {
+      let lastErr = null;
+      for (const id of ids) {
         try {
-          const st = await resolveStream(id, br);
-          out[String(id)] = st;
+          out[String(id)] = await resolveStream(id, br);
         } catch (e) {
-          hostLog('stream.resolve 失败 ' + id + '：' + (e && e.message ? e.message : e));
+          hostLog('stream.resolve 失败 ' + id + '：' + msgOf(e));
+          lastErr = e;
         }
       }
+      // 全部失败（含宿主正常播放时的单曲请求）：把带可读文案的错误抛给宿主展示，
+      // 不能吞掉后返回空 map——那样宿主只会显示笼统的「无版权或需要会员」并把歌跳过去。
+      if (!Object.keys(out).length && lastErr) throw lastErr;
       return out;
     }
     case 'lyric.get': {
       const d = await ensureView(i('id'));
-      const lrc = await fetchSubtitleLrc(d);
-      return { lrc: lrc, translated: '', romaji: '' };
+      const info = await fetchSubtitleInfo(d);
+      if (info.message) hostLog('lyric.get ' + i('id') + '：' + info.message);
+      return { lrc: info.lrc, translated: '', romaji: '', message: info.message || '' };
     }
     case 'track.wiki': {
       const d = await ensureView(i('id'));
