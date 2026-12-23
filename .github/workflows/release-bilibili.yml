@@ -21,6 +21,8 @@ jobs:
       - name: Read plugin version
         id: ver
         shell: bash
+        env:
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
         run: |
           v=$(sed -n 's/^ \* @version //p' plugins/bilibili/plugin.js | head -n 1 | tr -d '\r')
           if [ -z "$v" ]; then echo 'missing @version' >&2; exit 1; fi
@@ -32,12 +34,17 @@ jobs:
             exit 1
           fi
           if [[ "$v" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]+$ ]]; then
-            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            pre=true
           else
-            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            pre=false
           fi
+          # 提交信息带 [stable] 标记时，允许把同版本号的测试版（YYYY.MM.DD.N）转正式版发布。
+          if printf '%s' "${COMMIT_MSG:-}" | grep -qF '[stable]'; then
+            pre=false
+          fi
+          echo "prerelease=$pre" >> "$GITHUB_OUTPUT"
           echo "version=$v" >> "$GITHUB_OUTPUT"
-          echo "Plugin version: $v"
+          echo "Plugin version: $v (prerelease=$pre)"
 
       - name: Publish GitHub Release (stable Latest / test Pre-release)
         env:
@@ -45,20 +52,34 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tag="bilibili-v${{ steps.ver.outputs.version }}"
+          v="${{ steps.ver.outputs.version }}"
+          tag="bilibili-v$v"
           pre_flag="${{ steps.ver.outputs.prerelease }}"
           cp plugins/bilibili/plugin.js bilibili.js
           sha=$(sha256sum bilibili.js | awk '{print $1}')
+          notes="自动发布自 main@${GITHUB_SHA}。SHA256: \`$sha\`"
+          # 可选：每个版本可在 .github/release-notes/<version>.md 补充正式版说明，自动附在发布记录后。
+          notes_file=".github/release-notes/${v}.md"
+          if [ -f "$notes_file" ]; then
+            notes="${notes}"$'\n\n'"$(cat "$notes_file")"
+          fi
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" bilibili.js --clobber
             if [ "$pre_flag" = "true" ]; then
-              gh release edit "$tag" --prerelease >/dev/null
+              gh release edit "$tag" --prerelease \
+                --title "哔哩哔哩插件 $v" \
+                --notes "$notes" >/dev/null
+            else
+              # 正式版：同版本再发 / 测试版 [stable] 转正式版时，确保非 Pre-release 且重新标为 Latest。
+              gh release edit "$tag" --prerelease=false --latest \
+                --title "哔哩哔哩插件 $v" \
+                --notes "$notes" >/dev/null
             fi
           else
             pre=()
             if [ "$pre_flag" = "true" ]; then pre+=(--prerelease); fi
             gh release create "$tag" bilibili.js \
-              --title "哔哩哔哩插件 ${{ steps.ver.outputs.version }}" \
+              --title "哔哩哔哩插件 $v" \
               "${pre[@]}" \
-              --notes "自动发布自 main@${GITHUB_SHA}。SHA256: \`$sha\`"
+              --notes "$notes"
           fi
