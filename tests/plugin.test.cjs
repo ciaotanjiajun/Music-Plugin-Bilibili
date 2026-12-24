@@ -346,33 +346,37 @@ test('登录风控 / 极验失败文案可读并引导扫码或 Cookie', async (
   );
 });
 
-test('lyric.get：未登录返回明确提示并记录接口/status/字幕条数', async () => {
+test('lyric.get：只走 WBI /x/player/wbi/v2，参数绑定 bvid+aid+cid，未登录返回明确空态', async () => {
+  let lyricUrl = null;
   const ctx = createPlugin(baseHandler({
-    '/x/player/v2': async () => jsonResponse({
-      code: 0,
-      data: { need_login_subtitle: true, subtitle: { subtitles: [] } },
-    }),
-    '/x/player/wbi/v2': async () => jsonResponse({
-      code: 0,
-      data: { need_login_subtitle: true, subtitle: { subtitles: [] } },
-    }),
+    '/x/player/wbi/v2': async ({ url }) => {
+      lyricUrl = url;
+      return jsonResponse({
+        code: 0,
+        data: { need_login_subtitle: true, subtitle: { subtitles: [] } },
+      });
+    },
   }));
   const res = await ctx.plugin.dispatch('lyric.get', { id: 1001 });
   assert.equal(res.lrc, '');
   assert.equal(res.message, '登录后可获取视频字幕歌词');
+  assert.ok(lyricUrl);
+  assert.equal(lyricUrl.searchParams.get('bvid'), 'BV1xx411c7mD');
+  assert.equal(lyricUrl.searchParams.get('aid'), '1001');
+  assert.equal(lyricUrl.searchParams.get('cid'), '2002');
+  assert.ok(lyricUrl.searchParams.get('w_rid'));
+  assert.ok(lyricUrl.searchParams.get('wts'));
+  assert.equal(ctx.calls.some((c) => new URL(c.url).pathname === '/x/player/v2'), false);
   const text = ctx.logs.join('\n');
-  assert.match(text, /\/x\/player\/v2/);
+  assert.match(text, /\/x\/player\/wbi\/v2/);
+  assert.match(text, /aid=1001 bvid=BV1xx411c7mD cid=2002/);
   assert.match(text, /status=200/);
   assert.match(text, /字幕=0 条/);
 });
 
-test('lyric.get：已登录无字幕提示，有 CC/AI 字幕时下载并转 LRC', async () => {
+test('lyric.get：已登录无字幕提示，中文字幕优先且人工字幕优先于 AI 字幕', async () => {
   const state = { cookies: { SESSDATA: 'lyric-sess', buvid3: 'B3TEST', b_nut: '1' } };
   const emptyCtx = createPlugin(baseHandler({
-    '/x/player/v2': async () => jsonResponse({
-      code: 0,
-      data: { subtitle: { subtitles: [] } },
-    }),
     '/x/player/wbi/v2': async () => jsonResponse({
       code: 0,
       data: { subtitle: { subtitles: [] } },
@@ -384,28 +388,390 @@ test('lyric.get：已登录无字幕提示，有 CC/AI 字幕时下载并转 LRC
   assert.ok(emptyCtx.logs.every((line) => !line.includes('lyric-sess')));
 
   const subCtx = createPlugin(baseHandler({
-    '/x/player/v2': async () => jsonResponse({
+    '/x/player/wbi/v2': async () => jsonResponse({
       code: 0,
       data: {
         subtitle: {
-          subtitles: [{
-            lan: 'ai-zh',
-            lan_doc: '中文（AI生成）',
-            subtitle_url: '//sub.example/music.json',
-          }],
+          subtitles: [
+            { id: 201, lan: 'ai-zh', lan_doc: '中文（AI生成）', type: 1, subtitle_url: '//sub.example/ai-zh.json' },
+            { id: 202, lan: 'en-US', type: 0, subtitle_url: '//sub.example/en.json' },
+            { id: 203, lan: 'zh-CN', lan_doc: '中文', type: 0, subtitle_url: '//sub.example/human-zh.json' },
+          ],
         },
       },
     }),
-    '/music.json': async () => jsonResponse({
-      body: [{ from: 1.5, to: 3, content: '歌词测试' }],
+    '/human-zh.json': async () => jsonResponse({
+      body: [{ from: 1.5, to: 3, content: '人工中文歌词' }],
     }),
   }), state);
   const got = await subCtx.plugin.dispatch('lyric.get', { id: 1001 });
   assert.equal(got.message, '');
-  assert.equal(got.lrc, '[00:01.50]歌词测试');
+  assert.equal(got.lrc, '[00:01.50]人工中文歌词');
   const text = subCtx.logs.join('\n');
-  assert.match(text, /\/x\/player\/v2/);
-  assert.match(text, /status=200/);
-  assert.match(text, /字幕=1 条/);
+  assert.match(text, /\/x\/player\/wbi\/v2/);
+  assert.match(text, /aid=1001 bvid=BV1xx411c7mD cid=2002/);
+  assert.match(text, /id=203 lan=zh-CN type=0/);
+  assert.match(text, /sub\.example\/human-zh\.json/);
+  assert.ok(subCtx.calls.some((c) => new URL(c.url).pathname === '/human-zh.json'));
+  assert.ok(subCtx.calls.every((c) => !new URL(c.url).pathname.includes('ai-zh')));
   assert.ok(subCtx.logs.every((line) => !line.includes('lyric-sess')));
+
+  // type === 1 识别为 AI 字幕；没有人工中文时仍优先 lan 含 zh 的 AI 中文字幕。
+  const aiCtx = createPlugin(baseHandler({
+    '/x/player/wbi/v2': async () => jsonResponse({
+      code: 0,
+      data: {
+        subtitle: {
+          subtitles: [
+            { id: 301, lan: 'en-US', type: 0, subtitle_url: '//sub.example/human-en.json' },
+            { id: 302, lan: 'zh-CN', type: 1, subtitle_url: '//sub.example/ai-zh-type1.json' },
+          ],
+        },
+      },
+    }),
+    '/ai-zh-type1.json': async () => jsonResponse({
+      body: [{ from: 2, to: 4, content: 'AI中文歌词' }],
+    }),
+  }), state);
+  const aiGot = await aiCtx.plugin.dispatch('lyric.get', { id: 1001 });
+  assert.equal(aiGot.lrc, '[00:02.00]AI中文歌词');
+  const aiLogs = aiCtx.logs.join('\n');
+  assert.match(aiLogs, /id=302 lan=zh-CN type=1/);
+  assert.match(aiLogs, /sub\.example\/ai-zh-type1\.json/);
+});
+
+test('lyric.get：切换不同 aid 不沿用上一条字幕', async () => {
+  const handler = baseHandler({
+    '/x/web-interface/view': async ({ url }) => {
+      const aid = Number(url.searchParams.get('aid'));
+      return jsonResponse({
+        code: 0,
+        data: Object.assign(viewPayload(), {
+          aid: aid,
+          bvid: 'BV' + aid,
+          cid: 2000 + aid,
+          title: '视频' + aid,
+        }),
+      });
+    },
+    '/x/player/wbi/v2': async ({ url }) => {
+      const aid = Number(url.searchParams.get('aid'));
+      const cid = Number(url.searchParams.get('cid'));
+      return jsonResponse({
+        code: 0,
+        data: {
+          subtitle: {
+            subtitles: [{
+              id: aid,
+              lan: 'zh-CN',
+              type: 0,
+              subtitle_url: '//sub.example/a' + aid + '-c' + cid + '.json',
+            }],
+          },
+        },
+      });
+    },
+    '/a1001-c3001.json': async () => jsonResponse({ body: [{ from: 1.5, to: 3, content: '第一首歌词' }] }),
+    '/a1002-c3002.json': async () => jsonResponse({ body: [{ from: 2, to: 4, content: '第二首歌词' }] }),
+  });
+  const ctx = createPlugin(handler);
+  const first = await ctx.plugin.dispatch('lyric.get', { id: 1001 });
+  const second = await ctx.plugin.dispatch('lyric.get', { id: 1002 });
+  assert.equal(first.lrc, '[00:01.50]第一首歌词');
+  assert.equal(second.lrc, '[00:02.00]第二首歌词');
+  assert.match(ctx.logs.join('\n'), /a1002-c3002\.json/);
+});
+
+test('lyric.get 与 stream.resolve：同一 aid 不同 cid 不串字幕，播放与歌词绑定同一 cid', async () => {
+  const playUrls = [];
+  const ctx = createPlugin(baseHandler({
+    '/x/web-interface/view': async () => jsonResponse({
+      code: 0,
+      data: Object.assign(viewPayload(), {
+        pages: [{ cid: 2002, duration: 200 }, { cid: 3003, duration: 180 }],
+      }),
+    }),
+    '/x/player/wbi/v2': async ({ url }) => {
+      const cid = Number(url.searchParams.get('cid'));
+      return jsonResponse({
+        code: 0,
+        data: {
+          subtitle: {
+            subtitles: [{
+              id: cid,
+              lan: 'zh-CN',
+              type: 0,
+              subtitle_url: '//sub.example/cid-' + cid + '.json',
+            }],
+          },
+        },
+      });
+    },
+    '/cid-2002.json': async () => jsonResponse({ body: [{ from: 1, to: 2, content: '歌词2002' }] }),
+    '/cid-3003.json': async () => jsonResponse({ body: [{ from: 3, to: 4, content: '歌词3003' }] }),
+    '/x/player/playurl': async ({ url }) => {
+      playUrls.push(url);
+      return jsonResponse({
+        code: 0,
+        data: {
+          dash: {
+            audio: [{
+              id: 30280,
+              bandwidth: 192000,
+              baseUrl: 'https://upos-sz-mirrorcos.bilivideo.com/audio.m4s',
+            }],
+          },
+        },
+      });
+    },
+  }));
+  const p1 = await ctx.plugin.dispatch('lyric.get', { id: 1001, cid: 2002 });
+  const p2 = await ctx.plugin.dispatch('lyric.get', { id: 1001, cid: 3003 });
+  assert.equal(p1.lrc, '[00:01.00]歌词2002');
+  assert.equal(p2.lrc, '[00:03.00]歌词3003');
+  const stream = await ctx.plugin.dispatch('stream.resolve', { ids: [1001], br: 320000, cid: 3003 });
+  assert.ok(stream['1001'].url.includes('bilivideo.com'));
+  assert.ok(playUrls.length > 0);
+  assert.equal(playUrls[0].searchParams.get('cid'), '3003');
+  assert.equal(playUrls[0].searchParams.get('bvid'), 'BV1xx411c7mD');
+  const p3 = await ctx.plugin.dispatch('lyric.get', { id: 1001, cid: 3003 });
+  assert.equal(p3.lrc, '[00:03.00]歌词3003');
+});
+
+test('search.tracks：放开全站搜索，保留音乐分区与标签命中视频并过滤无关标签', async () => {
+  let searchUrl = null;
+  const tagCalls = [];
+  const tagsByBvid = {
+    BV3004: ['纯音乐'],
+    BV3005: ['游戏', '科技'],
+  };
+  const route = baseHandler({
+    '/x/web-interface/wbi/search/type': async ({ url }) => {
+      searchUrl = url;
+      return jsonResponse({
+        code: 0,
+        data: {
+          numResults: 6,
+          numPages: 1,
+          result: [
+            { aid: 3001, bvid: 'BV3001', title: '音乐分区视频', tid: 3, tname: '音乐', duration: 120, pic: '//cover1', author: 'UP1' },
+            { aid: 3002, bvid: 'BV3002', title: '标签翻唱', tid: 21, tname: '日常', tag: '音乐,翻唱', duration: 121, pic: '//cover2', author: 'UP2' },
+            { aid: 3003, bvid: 'BV3003', title: '科普视频', tid: 21, tname: '知识', tag: '科普,科技', duration: 122, pic: '//cover3', author: 'UP3' },
+            { aid: 3004, bvid: 'BV3004', title: '补查纯音乐', tid: 21, tname: '日常', duration: 123, pic: '//cover4', author: 'UP4' },
+            { aid: 3005, bvid: 'BV3005', title: '补查游戏', tid: 21, tname: '日常', duration: 124, pic: '//cover5', author: 'UP5' },
+            { aid: 3006, bvid: 'BV3006', title: '大写RAP', tid: 21, tname: '日常', tag: 'RAP', duration: 125, pic: '//cover6', author: 'UP6' },
+          ],
+        },
+      });
+    },
+    '/x/tag/archive/tags': async ({ url }) => {
+      const bvid = url.searchParams.get('bvid');
+      tagCalls.push(bvid);
+      return jsonResponse({
+        code: 0,
+        data: (tagsByBvid[bvid] || []).map((name) => ({ tag_name: name })),
+      });
+    },
+  });
+  const ctx = createPlugin(route);
+  const page = await ctx.plugin.dispatch('search.tracks', { q: '测试', limit: 50, offset: 0 });
+  assert.ok(searchUrl);
+  assert.equal(searchUrl.searchParams.get('tids'), null);
+  assert.deepEqual(page.items.map((item) => item.id), [3001, 3002, 3004, 3006]);
+  assert.deepEqual(tagCalls.slice().sort(), ['BV3004', 'BV3005']);
+
+  const beforeCalls = tagCalls.length;
+  const again = await ctx.plugin.dispatch('search.tracks', { q: '测试', limit: 50, offset: 0 });
+  assert.deepEqual(again.items.map((item) => item.id), [3001, 3002, 3004, 3006]);
+  assert.equal(tagCalls.length, beforeCalls, '标签补查结果应按 aid 缓存复用');
+});
+
+test('user.detail recentSongs：读取观看历史、标签过滤、去重排序并缓存标签', async () => {
+  const tagCalls = [];
+  const tagsByBvid = {
+    BV2002: ['翻唱', '日常'],
+    BV2003: ['科普', '科技'],
+    BV2005: ['吉他'],
+  };
+  const page1 = [
+    {
+      title: '音乐分区视频', cover: '//i0.hdslb.com/cover2001.jpg', duration: 210,
+      author_name: 'UP2001', author_mid: 3001, view_at: 5000,
+      tid: 3, tname: '音乐', history: { oid: 2001, bvid: 'BV2001' },
+    },
+    {
+      title: '标签翻唱视频', cover: '//i0.hdslb.com/cover2002.jpg', duration: 220,
+      author_name: 'UP2002', author_mid: 3002, view_at: 4000,
+      tid: 21, tname: '日常', history: { oid: 2002, bvid: 'BV2002' },
+    },
+    {
+      title: '科普视频', cover: '//i0.hdslb.com/cover2003.jpg', duration: 230,
+      author_name: 'UP2003', author_mid: 3003, view_at: 3000,
+      tid: 21, tname: '知识', history: { oid: 2003, bvid: 'BV2003' },
+    },
+    {
+      title: '音乐分区视频', cover: '//i0.hdslb.com/cover2001.jpg', duration: 210,
+      author_name: 'UP2001', author_mid: 3001, view_at: 2500,
+      tid: 3, tname: '音乐', history: { oid: 2001, bvid: 'BV2001' },
+    },
+    {
+      title: '内嵌纯音乐视频', cover: '//i0.hdslb.com/cover2004.jpg', duration: 240,
+      author_name: 'UP2004', author_mid: 3004, view_at: 2000,
+      tag: '纯音乐,轻音乐',
+      tid: 21, tname: '日常', history: { oid: 2004, bvid: 'BV2004' },
+    },
+  ];
+  const page2 = [
+    {
+      title: '吉他演奏视频', cover: '//i0.hdslb.com/cover2005.jpg', duration: 250,
+      author_name: 'UP2005', author_mid: 3005, view_at: 1000,
+      tid: 21, tname: '日常', history: { oid: 2005, bvid: 'BV2005' },
+    },
+    {
+      title: '科普视频', cover: '//i0.hdslb.com/cover2003.jpg', duration: 230,
+      author_name: 'UP2003', author_mid: 3003, view_at: 900,
+      tid: 21, tname: '知识', history: { oid: 2003, bvid: 'BV2003' },
+    },
+  ];
+  const handler = baseHandler({
+    '/x/web-interface/card': async () => jsonResponse({
+      code: 0,
+      data: {
+        card: { mid: 10001, name: '历史用户', face: '//face.jpg', sign: '签名' },
+        follower: 12,
+      },
+    }),
+    '/x/web-interface/history/cursor': async ({ url }) => {
+      const max = url.searchParams.get('max');
+      const fromSecond = max === '100';
+      return jsonResponse({
+        code: 0,
+        data: {
+          list: fromSecond ? page2 : page1,
+          cursor: fromSecond ? { max: 0, view_at: 0 } : { max: 100, view_at: 100 },
+        },
+      });
+    },
+    '/x/tag/archive/tags': async ({ url }) => {
+      const bvid = url.searchParams.get('bvid');
+      tagCalls.push(bvid);
+      return jsonResponse({
+        code: 0,
+        data: (tagsByBvid[bvid] || []).map((name) => ({ tag_name: name })),
+      });
+    },
+  });
+  const ctx = createPlugin(handler, {
+    cookies: { SESSDATA: 'hist-sess', buvid3: 'B3TEST', b_nut: '1' },
+  });
+  const detail = await ctx.plugin.dispatch('user.detail', { uid: 10001 });
+  assert.equal(detail.nickname, '历史用户');
+  assert.deepEqual(detail.recentSongs.map((s) => s.id), [2001, 2002, 2004, 2005]);
+  const first = detail.recentSongs[0];
+  assert.equal(first.name, '音乐分区视频');
+  assert.equal(first.artists[0].name, 'UP2001');
+  assert.equal(first.artists[0].id, 3001);
+  assert.equal(first.coverUrl, 'https://i0.hdslb.com/cover2001.jpg');
+  assert.equal(first.durationMs, 210000);
+  assert.equal(first.mvId, 2001);
+  assert.equal(first.albumName, 'B站视频 BV2001');
+  assert.ok(tagCalls.includes('BV2002'));
+  assert.ok(tagCalls.includes('BV2003'));
+  assert.ok(tagCalls.includes('BV2005'));
+  assert.ok(!tagCalls.includes('BV2001'));
+  assert.ok(!tagCalls.includes('BV2004'));
+
+  const beforeCalls = tagCalls.length;
+  const second = await ctx.plugin.dispatch('user.detail', { uid: 10001 });
+  assert.equal(second.recentSongs.length, 4);
+  assert.equal(tagCalls.length, beforeCalls, '同一 aid 的标签应命中内存缓存');
+  assert.match(ctx.logs.join('\n'), /最近在听/);
+  assert.ok(ctx.logs.every((line) => !line.includes('hist-sess')));
+});
+
+test('user.detail recentSongs：最多抓取 2 页并限制最近 20 首', async () => {
+  let historyCalls = 0;
+  const makeItem = (n) => ({
+    title: '音乐' + n,
+    cover: '//i0.hdslb.com/c' + n + '.jpg',
+    duration: 60,
+    author_name: 'UP' + n,
+    author_mid: n,
+    view_at: 10000 - n,
+    tid: 3,
+    tname: '音乐',
+    history: { oid: 5000 + n, bvid: 'BV' + n },
+  });
+  const page1 = Array.from({ length: 15 }, (_, i) => makeItem(i));
+  const page2 = Array.from({ length: 25 }, (_, i) => makeItem(100 + i));
+  const ctx = createPlugin(baseHandler({
+    '/x/web-interface/card': async () => jsonResponse({
+      code: 0,
+      data: { card: { mid: 10001, name: '历史用户', face: '//face.jpg' }, follower: 0 },
+    }),
+    '/x/web-interface/history/cursor': async ({ url }) => {
+      historyCalls++;
+      const second = url.searchParams.get('max') === '123';
+      return jsonResponse({
+        code: 0,
+        data: {
+          list: second ? page2 : page1,
+          cursor: second ? { max: 0, view_at: 0 } : { max: 123, view_at: 456 },
+        },
+      });
+    },
+  }), { cookies: { SESSDATA: 'hist-sess', buvid3: 'B3TEST', b_nut: '1' } });
+  const detail = await ctx.plugin.dispatch('user.detail', { uid: 10001 });
+  assert.equal(detail.recentSongs.length, 20);
+  assert.equal(historyCalls, 2);
+});
+
+test('user.detail recentSongs：未登录或历史接口失败返回空列表且不影响账号资料', async () => {
+  const cardHandler = {
+    '/x/web-interface/card': async () => jsonResponse({
+      code: 0,
+      data: { card: { mid: 10001, name: '历史用户', face: '//face.jpg' }, follower: 0 },
+    }),
+  };
+  const anonCtx = createPlugin(baseHandler(cardHandler));
+  const anon = await anonCtx.plugin.dispatch('user.detail', { uid: 10001 });
+  assert.equal(anon.nickname, '历史用户');
+  assert.deepEqual(anon.recentSongs, []);
+  assert.equal(anonCtx.calls.some((c) => new URL(c.url).pathname === '/x/web-interface/history/cursor'), false);
+  assert.match(anonCtx.logs.join('\n'), /最近在听：未登录/);
+
+  const failCtx = createPlugin(baseHandler(Object.assign({}, cardHandler, {
+    '/x/web-interface/history/cursor': async () => jsonResponse({ code: -101, message: '账号未登录' }),
+  })), { cookies: { SESSDATA: 'hist-sess', buvid3: 'B3TEST', b_nut: '1' } });
+  const failed = await failCtx.plugin.dispatch('user.detail', { uid: 10001 });
+  assert.equal(failed.nickname, '历史用户');
+  assert.deepEqual(failed.recentSongs, []);
+  assert.match(failCtx.logs.join('\n'), /最近在听：观看历史接口返回/);
+});
+
+test('recommend.daily：每日推荐统一复用 isMusicRelated，保留标签命中音乐的视频', async () => {
+  const ctx = createPlugin(baseHandler({
+    '/x/web-interface/newlist': async () => jsonResponse({
+      code: 0,
+      data: {
+        archives: [
+          {
+            aid: 4001, bvid: 'BV4001', cid: 40010, title: '标签纯音乐', tid: 21, tname: '日常',
+            tag: '纯音乐', duration: 100, pic: '//cover', owner: { mid: 1, name: 'UP' },
+          },
+          {
+            aid: 4002, bvid: 'BV4002', cid: 40020, title: '科普视频', tid: 21, tname: '知识',
+            tag: '科普', duration: 100, pic: '//cover', owner: { mid: 2, name: 'UP2' },
+          },
+          {
+            aid: 4003, bvid: 'BV4003', cid: 40030, title: '音乐分区', tid: 3, tname: '音乐',
+            duration: 100, pic: '//cover', owner: { mid: 3, name: 'UP3' },
+          },
+        ],
+      },
+    }),
+    '/x/web-interface/ranking/region': async () => jsonResponse({ code: 0, data: [] }),
+  }));
+  const list = await ctx.plugin.dispatch('recommend.daily', {});
+  assert.deepEqual(list.map((item) => item.id).sort((a, b) => a - b), [4001, 4003]);
 });

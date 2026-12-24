@@ -1,7 +1,7 @@
 /**
  * @id bilibili
  * @name 哔哩哔哩
- * @version 2026.12.24.2
+ * @version 2026.12.24.3
  * @description 哔哩哔哩在线源
  * @author ciaotanjiajun
  * @capabilities search,track,stream,mv,lyric,recommend,recommend.public,artist,chart,user,wiki,auth,auth.qr,auth.sms,auth.password,auth.cookie
@@ -11,7 +11,7 @@
 // 插件版本号单一来源：头部的 @version 与 handshake 返回值都从 PLUGIN_VERSION 取。
 // 口径与主程序一致：正式版 YYYY.MM.DD（只有日期，发普通 GitHub Release）；
 // 测试/debug 版 YYYY.MM.DD.N（日期后加 .N，发 Pre-release；日期不递增，N 当天递增且不复用）。
-const PLUGIN_VERSION = '2026.12.24.2';
+const PLUGIN_VERSION = '2026.12.24.3';
 
 const API_HOST = 'https://api.bilibili.com';
 const PASSPORT_HOST = 'https://passport.bilibili.com';
@@ -44,12 +44,23 @@ const WBI_TTL_MS = 8 * 60 * 60 * 1000;
 const SEARCH_PAGE_MAX = 50;
 // 音乐榜不再下发自制封面（原 rank_cover.jpg 已移除）：charts.list 与伪歌单详情的 coverUrl 统一为空字符串，
 // 由软件侧统一回退显示软件应用图标。
-// B 站音乐主分区 tid，搜索只取音乐区，避免全站视频混入曲库。
+// B 站音乐主分区 tid：音乐区流、音乐榜仍以该分区为准；搜索已放开全站，由 isMusicRelated 过滤。
 const MUSIC_TID = 3;
 // 音乐区全部分区：旧编号 tid（主分区 3 + 子分区）与 v2 编号 tid_v2（主分区 1003 + 子分区 2016–2027）。
-// 每日推荐按条目自己的 tid / tid_v2 / tname 判定是否属于音乐区，避免非音乐分区视频混入。
 const MUSIC_TIDS = new Set([3, 28, 29, 30, 31, 59, 130, 193, 194, 243, 244, 265, 266, 267]);
 const MUSIC_TIDS_V2 = new Set([1003, 2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025, 2026, 2027]);
+// 非音乐分区视频的标签关键词：标签名包含其中任意词即认定为音乐相关内容，匹配不区分大小写。
+const MUSIC_TAG_KEYWORDS = [
+  '音乐', '歌曲', '歌', '曲', '唱', '翻唱', '弹唱', '演奏', '纯音乐', '伴奏', '合唱',
+  '乐器', '钢琴', '吉他', '小提琴', '古筝', '二胡', '笛', '鼓', '贝斯', '说唱',
+  'rap', '电音', '摇滚', '民谣', '古风', '国风', 'vocaloid', '虚拟歌姬',
+  'bgm', 'ost', 'mv', 'live', '现场', '翻弹', 'remix', 'dj',
+];
+// 最近在听：观看历史最多抓取 2 页，目标填满最近 20 首，硬上限 30 首。
+const RECENT_MUSIC_TARGET = 20;
+const RECENT_MUSIC_MAX = 30;
+const HISTORY_PAGE_SIZE = 30;
+const VIDEO_TAG_CACHE_MAX = 500;
 
 // ---------------------------------------------------------------------------
 // 基础工具：UTF-8 / MD5（纯 JS，无任何宿主扩展依赖）
@@ -241,7 +252,9 @@ let wbiCache = null;
 let buvidPending = null;
 let wbiPending = null;
 let viewCache = {};
+let viewCidCache = {};
 let artistNameCache = {};
+let videoTagCache = new Map();
 
 function loadState() {
   state = musicHost.state && typeof musicHost.state === 'object'
@@ -683,7 +696,15 @@ function rememberView(d) {
   out.duration = toInt(m.duration, toInt(firstPage.duration));
   out.owner = asMap(m.owner);
   delete out.partial;
-  viewCache[String(aid)] = out;
+  const key = String(aid);
+  const existing = viewCache[key];
+  if (out.cid > 0) {
+    // 建立 aid + cid 的稳定映射：同一 aid 的不同分 P 各自留档，不能只用一个 aid 缓存互相覆盖。
+    viewCidCache[key + ':' + out.cid] = out;
+    if (!existing || !existing.cid || toInt(existing.cid) === out.cid) viewCache[key] = out;
+  } else if (!existing) {
+    viewCache[key] = out;
+  }
   return out;
 }
 
@@ -728,7 +749,7 @@ async function ensureView(aid) {
   if (!id) throw new Error('无效的视频 ID');
   const key = String(id);
   const cached = viewCache[key];
-  if (cached && cached.cid) return cached;
+  if (cached && cached.cid && cached.bvid) return cached;
   try {
     const v = await fetchViewUnsigned(id);
     if (v && v.cid) return v;
@@ -745,6 +766,25 @@ async function ensureView(aid) {
   return view;
 }
 
+// stream.resolve 与 lyric.get 共用同一套 cid 解析：默认取 view 的首个分 P cid；
+// 如果调用方显式传入 cid（为后续按分 P 播放预留），则优先使用该 cid 并绑定同一 bvid / aid。
+async function resolveVideoBinding(aid, requestedCid) {
+  const id = toInt(aid);
+  const view = await ensureView(id);
+  const wantCid = toInt(requestedCid);
+  const cid = wantCid > 0 ? wantCid : toInt(view.cid);
+  if (toInt(view.aid) <= 0 || !toStr(view.bvid) || cid <= 0) {
+    throw new Error('获取视频信息失败：缺少视频 bvid / cid');
+  }
+  const cached = wantCid > 0 ? viewCidCache[String(toInt(view.aid)) + ':' + cid] : null;
+  const merged = Object.assign({}, view, cached || {}, {
+    aid: toInt(view.aid),
+    bvid: toStr(view.bvid),
+    cid: cid,
+  });
+  return { video: merged, aid: toInt(merged.aid), bvid: toStr(merged.bvid), cid: cid };
+}
+
 // ---------------------------------------------------------------------------
 // B 站接口：搜索 / 详情 / 取流 / 歌词 / 视频百科
 // ---------------------------------------------------------------------------
@@ -754,6 +794,7 @@ async function searchVideos(keyword, page, pageSize) {
   if (!kw) throw new Error('搜索关键词不能为空');
   const ps = Math.max(1, Math.min(SEARCH_PAGE_MAX, toInt(pageSize, 30) || 30));
   const pn = Math.max(1, toInt(page, 1) || 1);
+  // 不再硬限制 tids：允许全站搜索，再按分区或音乐相关标签过滤，保留接口原始顺序。
   const r = await getWbiJson('/x/web-interface/wbi/search/type', {
     search_type: 'video',
     keyword: kw,
@@ -761,13 +802,26 @@ async function searchVideos(keyword, page, pageSize) {
     page_size: ps,
     order: 'totalrank',
     platform: 'pc',
-    tids: MUSIC_TID,
   }, { headers: { Referer: 'https://search.bilibili.com/' } });
   if (toInt(r.code) !== 0) throw new Error('搜索失败：' + apiMessage(r));
   const data = asMap(r.data);
   const raw = asList(data.result);
+  const items = [];
+  for (const e of raw) {
+    const m = asMap(e);
+    const aid = toInt(m.aid);
+    if (aid <= 0) continue;
+    const embedded = extractVideoTags(m);
+    if (embedded.length) rememberVideoTags(aid, embedded);
+    let musicOk = isMusicRelated(m, embedded);
+    if (!musicOk && !embedded.length) {
+      const fetched = await fetchVideoTagsByAid(aid, toStr(m.bvid));
+      musicOk = isMusicRelated(m, fetched);
+    }
+    if (musicOk) items.push(m);
+  }
   return {
-    items: raw.filter((e) => toInt(asMap(e).aid) > 0),
+    items: items,
     total: toInt(data.numResults, raw.length),
     pages: toInt(data.numPages, 1),
     page: pn,
@@ -914,8 +968,9 @@ async function fetchPlayUrlData(d, html5) {
   throw lastErr || new Error('获取播放地址失败');
 }
 
-async function resolveStream(aid, br) {
-  const d = await ensureView(aid);
+async function resolveStream(aid, br, requestedCid) {
+  const binding = await resolveVideoBinding(aid, requestedCid);
+  const d = binding.video;
   assertPlayable(d);
   const r = await fetchPlayUrlData(d, false);
   const data = asMap(r.data);
@@ -1074,19 +1129,34 @@ async function fetchMvDetail(id) {
   };
 }
 
+function isAiSubtitle(sub) {
+  const m = asMap(sub);
+  if (toInt(m.type, 0) === 1) return true;
+  return /^ai[-_]/i.test(toStr(m.lan));
+}
+
+// PiliPlus 字幕选择规则：lan 包含 zh 优先；同语言优先级下人工字幕优先于 AI 字幕（type === 1 识别为 AI）。
 function pickSubtitle(list) {
   const arr = asList(list).filter((e) => toStr(asMap(e).subtitle_url));
   if (!arr.length) return null;
-  // B 站字幕语言码大小写不固定（zh-CN / zh-Hans / zh-Hant / ai-zh / ai-en / en-US …），统一按小写比对。
-  // 优先人工 CC（简体 → 繁体），其次 AI 字幕（ai-zh → ai-en），最后英文与其他。
-  const prefs = ['zh-cn', 'zh-hans', 'ai-zh', 'zh-hant', 'zh-tw', 'zh-hk', 'zh', 'en-us', 'ai-en', 'en'];
-  for (const p of prefs) {
-    for (const e of arr) {
-      const m = asMap(e);
-      if (toStr(m.lan).toLowerCase() === p) return m;
-    }
-  }
-  return asMap(arr[0]);
+  const ranked = arr.map((e, idx) => {
+    const m = asMap(e);
+    const lan = toStr(m.lan).toLowerCase();
+    return { item: m, idx: idx, zh: lan.indexOf('zh') >= 0, ai: isAiSubtitle(m) };
+  });
+  ranked.sort((a, b) => {
+    if (a.zh !== b.zh) return a.zh ? -1 : 1;
+    if (a.ai !== b.ai) return a.ai ? 1 : -1;
+    return a.idx - b.idx;
+  });
+  return ranked[0].item;
+}
+
+function urlHostPath(rawUrl) {
+  const s = fixUrl(rawUrl);
+  const m = /^https?:\/\/([^\/?#]+)([^?#]*)/i.exec(s);
+  if (!m) return { host: '', path: s };
+  return { host: m[1], path: m[2] || '/' };
 }
 
 // 从字幕 JSON 地址下载并转成 LRC。返回 { lrc, message }。
@@ -1117,64 +1187,63 @@ async function downloadSubtitleLrc(url, sub, d, label) {
 }
 
 // 取字幕歌词：返回 { lrc, message }。message 非空表示「没有拿到字幕」的明确原因（写日志 + 随返回值带给宿主）。
-// B 站歌词来自视频 CC 或 AI 字幕，未登录时接口不下发字幕列表：
-// ① 无签名 /x/player/v2 → ② 没拿到可用字幕（接口失败 / 返回 -352 / 列表为空）再试 WBI 签名 /x/player/wbi/v2；
-// 每次请求记录接口、HTTP status、code 与字幕条数（不打印 Cookie），便于区分未登录、无字幕或接口失败。
-// 拿到字幕列表后按语言优先级 pickSubtitle（人工 CC 简体 → 繁体 → AI 字幕 ai-zh → ai-en → …）下载转 LRC。
+// 按 PiliPlus 方式绑定当前视频：只请求 WBI 签名 /x/player/wbi/v2，参数同时带 bvid + aid + 当前播放 cid，
+// 只读取本次响应的 data.subtitle.subtitles，不跨歌曲 / 分 P 缓存字幕列表；下载只使用本次选中字幕项的 subtitle_url。
 async function fetchSubtitleInfo(d) {
-  const params = { aid: toInt(d.aid), cid: toInt(d.cid) };
+  const aid = toInt(d.aid);
+  const bvid = toStr(d.bvid);
+  const cid = toInt(d.cid);
+  const params = { aid: aid, bvid: bvid, cid: cid };
   const headers = { Referer: videoReferer(d) };
   const loggedIn = hasLoginCookie();
-  const attempts = [
-    { label: '/x/player/v2', run: () => getJsonMeta('/x/player/v2', params, { headers: headers }) },
-    { label: '/x/player/wbi/v2', run: () => getWbiJsonMeta('/x/player/wbi/v2', params, { headers: headers }) },
-  ];
-  let first = null;        // 首个请求成功（code=0）的接口返回摘要
-  let firstErr = '';       // 第一条失败原因（两条接口都失败时兜底文案）
-  let lastEmpty = '';      // 拿到字幕列表但内容为空 / 下载失败时的文案
-  hostLog('歌词字幕开始：aid=' + params.aid + ' cid=' + params.cid + ' 登录=' + (loggedIn ? '是' : '否'));
-  for (const at of attempts) {
-    let status = 0;
-    let r;
-    try {
-      const got = await at.run();
-      status = toInt(got && got.status, 0);
-      r = asMap(got && got.json);
-    } catch (e) {
-      const hs = toInt(e && e.httpStatus, 0);
-      hostLog('歌词字幕 ' + at.label + '：status=' + hs + ' 请求失败：' + msgOf(e));
-      if (!firstErr) firstErr = '字幕获取失败：' + msgOf(e);
-      continue;
-    }
-    const code = toInt(r.code, -1);
-    const data = asMap(r.data);
-    const subRoot = asMap(data.subtitle);
-    const subs = asList(subRoot.subtitles);
-    const needLogin = data.need_login_subtitle === true || subRoot.need_login_subtitle === true;
-    hostLog('歌词字幕 ' + at.label + '：status=' + status + ' code=' + code
-      + ' 字幕=' + subs.length + ' 条 need_login=' + (needLogin ? 'true' : 'false')
-      + ' 登录=' + (loggedIn ? '是' : '否'));
-    if (code !== 0) {
-      if (!firstErr) firstErr = '字幕获取失败：' + apiMessage(r);
-      continue;
-    }
-    if (!first) first = { needLogin: needLogin, subsCount: subs.length };
-    else if (needLogin && !first.needLogin) first.needLogin = true;
-    const sub = pickSubtitle(subs);
-    if (!sub) continue;
-    const url = fixUrl(sub.subtitle_url);
-    if (!url) continue;
-    const got = await downloadSubtitleLrc(url, sub, d, at.label);
-    if (got.lrc) return got;
-    lastEmpty = got.message;
+  const endpoint = '/x/player/wbi/v2';
+  hostLog('歌词字幕开始：aid=' + aid + ' bvid=' + bvid + ' cid=' + cid + ' 登录=' + (loggedIn ? '是' : '否'));
+  let status = 0;
+  let r = {};
+  try {
+    const got = await getWbiJsonMeta(endpoint, params, { headers: headers });
+    status = toInt(got && got.status, 0);
+    r = asMap(got && got.json);
+  } catch (e) {
+    const hs = toInt(e && e.httpStatus, 0);
+    hostLog('歌词字幕 ' + endpoint + '：aid=' + aid + ' bvid=' + bvid + ' cid=' + cid
+      + ' status=' + hs + ' 请求失败：' + msgOf(e));
+    return {
+      lrc: '',
+      message: loggedIn ? ('字幕获取失败：' + msgOf(e)) : '登录后可获取视频字幕歌词',
+    };
   }
-  if (first) {
-    if (lastEmpty) return { lrc: '', message: lastEmpty };
+  const code = toInt(r.code, -1);
+  const data = asMap(r.data);
+  const subRoot = asMap(data.subtitle);
+  const subs = asList(subRoot.subtitles);
+  const needLogin = data.need_login_subtitle === true || subRoot.need_login_subtitle === true;
+  hostLog('歌词字幕 ' + endpoint + '：aid=' + aid + ' bvid=' + bvid + ' cid=' + cid
+    + ' status=' + status + ' code=' + code + ' 字幕=' + subs.length + ' 条'
+    + ' need_login=' + (needLogin ? 'true' : 'false') + ' 登录=' + (loggedIn ? '是' : '否'));
+  if (code !== 0) {
+    if (!loggedIn) return { lrc: '', message: '登录后可获取视频字幕歌词' };
+    return { lrc: '', message: '字幕获取失败：' + apiMessage(r) };
+  }
+  const sub = pickSubtitle(subs);
+  if (!sub) {
     if (!loggedIn) return { lrc: '', message: '登录后可获取视频字幕歌词' };
     return { lrc: '', message: '该视频没有字幕，暂无歌词' };
   }
-  if (!loggedIn) return { lrc: '', message: '登录后可获取视频字幕歌词' };
-  return { lrc: '', message: firstErr || '字幕获取失败' };
+  const url = fixUrl(sub.subtitle_url);
+  if (!url) {
+    return {
+      lrc: '',
+      message: loggedIn ? '该视频没有字幕，暂无歌词' : '登录后可获取视频字幕歌词',
+    };
+  }
+  const hp = urlHostPath(url);
+  hostLog('歌词字幕选中：aid=' + aid + ' bvid=' + bvid + ' cid=' + cid
+    + ' id=' + toStr(sub.id, toStr(sub.id_str, '')) + ' lan=' + toStr(sub.lan)
+    + ' type=' + toInt(sub.type, 0) + ' url=' + hp.host + hp.path);
+  const got = await downloadSubtitleLrc(url, sub, d, endpoint);
+  if (got.lrc) return got;
+  return got;
 }
 
 function dtoVideoWiki(d) {
@@ -1276,6 +1345,104 @@ function isMusicPartition(v) {
   return tname.indexOf('音乐') >= 0;
 }
 
+// 解析标签列表：支持字符串「音乐,翻唱」、字符串数组，以及 { tag_name / name / tag } 对象数组。
+function tagNamesFrom(raw) {
+  const out = [];
+  const addName = (v) => {
+    const text = toStr(v);
+    if (!text) return;
+    for (const part of text.split(/[,，]/)) {
+      const name = part.trim();
+      if (name && out.indexOf(name) < 0) out.push(name);
+    }
+  };
+  const addOne = (item) => {
+    if (item === null || item === undefined) return;
+    if (typeof item === 'string' || typeof item === 'number') {
+      addName(item);
+      return;
+    }
+    const m = asMap(item);
+    addName(m.tag_name);
+    addName(m.name);
+    addName(m.tag);
+  };
+  if (Array.isArray(raw)) {
+    for (const item of raw) addOne(item);
+  } else if (raw && typeof raw === 'object') {
+    addOne(raw);
+  } else {
+    addName(raw);
+  }
+  return out;
+}
+
+function extractVideoTags(video) {
+  const m = asMap(video);
+  const out = [];
+  for (const raw of [m.tag, m.tags]) {
+    for (const name of tagNamesFrom(raw)) {
+      if (out.indexOf(name) < 0) out.push(name);
+    }
+  }
+  return out;
+}
+
+// 统一音乐内容判定：先看音乐分区；分区未命中时再看标签名是否包含音乐关键词，不区分大小写。
+function isMusicRelated(video, tags) {
+  const m = asMap(video);
+  if (isMusicPartition(m)) return true;
+  const names = extractVideoTags(m);
+  for (const name of tagNamesFrom(tags)) {
+    if (names.indexOf(name) < 0) names.push(name);
+  }
+  for (const name of names) {
+    const lower = name.toLowerCase();
+    for (const kw of MUSIC_TAG_KEYWORDS) {
+      if (lower.indexOf(kw) >= 0) return true;
+    }
+  }
+  return false;
+}
+
+function rememberVideoTags(aid, names) {
+  const key = String(toInt(aid));
+  if (key === '0') return;
+  if (videoTagCache.size >= VIDEO_TAG_CACHE_MAX) videoTagCache.clear();
+  videoTagCache.set(key, tagNamesFrom(names));
+}
+
+// 按 aid 做内存缓存查询 /x/tag/archive/tags?bvid=；失败只记录日志并返回空数组，不阻断上层列表。
+async function fetchVideoTagsByAid(aid, bvid) {
+  const id = toInt(aid);
+  const key = id > 0 ? String(id) : ('bvid:' + toStr(bvid));
+  if (videoTagCache.has(key)) return videoTagCache.get(key);
+  const bv = toStr(bvid);
+  if (!bv) {
+    videoTagCache.set(key, []);
+    return [];
+  }
+  try {
+    const r = await getJson('/x/tag/archive/tags', { bvid: bv }, {
+      headers: { Referer: 'https://www.bilibili.com/video/' + bv },
+    });
+    if (toInt(r.code) !== 0) {
+      hostLog('获取视频标签失败 aid=' + id + ' bvid=' + bv + '：' + apiMessage(r));
+      videoTagCache.set(key, []);
+      return [];
+    }
+    const raw = Array.isArray(r.data) ? r.data : asList(asMap(r.data).tags);
+    const names = tagNamesFrom(raw);
+    if (videoTagCache.size >= VIDEO_TAG_CACHE_MAX) videoTagCache.clear();
+    videoTagCache.set(key, names);
+    return names;
+  } catch (e) {
+    hostLog('获取视频标签失败 aid=' + id + ' bvid=' + bv + '：' + msgOf(e));
+    videoTagCache.set(key, []);
+    return [];
+  }
+}
+
 // --- 每日推荐（发现页；宿主 discovery_page.dart 的 requestTimeout = 15s） ---
 // 时延红线：最多 2 个并行轻请求，总耗时 ≈ 较快的那个成功请求，不串行堆叠、不做风控刷新重试。
 // 旧实现串行 4 段（WBI 首页推荐流 → newlist 第 1 页 → WBI 音乐榜 + 旧版分区榜回退 ×2 → newlist 第 2 页），
@@ -1297,7 +1464,7 @@ async function fetchMusicFeedFast(ps, pn) {
   const seen = new Set();
   for (const raw of asList(asMap(r.data).archives)) {
     const m = asMap(raw);
-    if (!isMusicPartition(m)) continue;
+    if (!isMusicRelated(m, extractVideoTags(m))) continue;
     const t = dtoTrackFromRawVideo(m);
     const id = toInt(t.id);
     if (id > 0 && !seen.has(id)) { seen.add(id); out.push(t); }
@@ -1314,6 +1481,13 @@ async function fetchMusicRegionRankFast() {
   const out = [];
   const seen = new Set();
   for (const raw of asList(r.data)) {
+    const m = asMap(raw);
+    // 该接口按 rid=3 音乐分区返回，条目常缺 tid/tname：缺省按音乐分区处理，显式非音乐字段仍走统一过滤。
+    const candidate = Object.assign({}, m, {
+      tid: toInt(m.tid) > 0 ? toInt(m.tid) : MUSIC_TID,
+      tname: toStr(m.tname, toStr(m.typename, '音乐')),
+    });
+    if (!isMusicRelated(candidate, extractVideoTags(m))) continue;
     const t = dtoTrackFromSearch(raw);
     const id = toInt(t.id);
     if (id > 0 && !seen.has(id)) { seen.add(id); out.push(t); }
@@ -1816,6 +1990,100 @@ async function fetchAccount() {
   };
 }
 
+function dtoTrackFromHistory(item, aid, bvid) {
+  const m = asMap(item);
+  const hist = asMap(m.history);
+  const authorName = toStr(m.author_name, toStr(hist.author_name, '未知UP主'));
+  const authorMid = toInt(m.author_mid, toInt(hist.author_mid, toInt(m.mid)));
+  const durSec = parseDuration(m.duration !== undefined ? m.duration : hist.duration);
+  const title = toStr(m.title, toStr(hist.title, '未命名视频'));
+  const cover = toStr(m.cover, toStr(hist.cover));
+  return {
+    id: aid,
+    name: cleanTitle(title),
+    artists: [{ id: authorMid, name: authorName }],
+    albumId: 0,
+    albumName: bvid ? ('B站视频 ' + bvid) : '哔哩哔哩',
+    coverUrl: fixUrl(cover),
+    durationMs: durSec * 1000,
+    mvId: aid > 0 ? aid : 0,
+    tags: [],
+  };
+}
+
+// 最近在听：读取当前登录账号的 B 站观看历史（最多 2 页，按最近观看顺序填满 20 首），
+// 每条历史按统一 isMusicRelated 过滤，标签按 aid 缓存 /x/tag/archive/tags?bvid=。
+// 未登录、接口失败或没有音乐历史时只记录日志并返回空数组，绝不让 user.detail 整体失败。
+async function fetchRecentMusicSongs() {
+  if (!hasLoginCookie()) {
+    hostLog('最近在听：未登录，返回空列表');
+    return [];
+  }
+  const collected = [];
+  const seen = new Set();
+  let pagesFetched = 0;
+  let cursor = { max: 0, view_at: 0 };
+  try {
+    for (let page = 0; page < 2 && collected.length < RECENT_MUSIC_TARGET; page++) {
+      let r;
+      try {
+        r = await getJson('/x/web-interface/history/cursor', {
+          max: toInt(cursor.max),
+          view_at: toInt(cursor.view_at),
+          business: 'archive',
+          ps: HISTORY_PAGE_SIZE,
+        });
+      } catch (e) {
+        hostLog('最近在听：读取观看历史失败：' + msgOf(e));
+        break;
+      }
+      if (toInt(r.code) !== 0 || !r.data) {
+        hostLog('最近在听：观看历史接口返回 code=' + toInt(r.code, -1) + ' ' + apiMessage(r));
+        break;
+      }
+      pagesFetched++;
+      const data = asMap(r.data);
+      const list = asList(data.list);
+      for (const raw of list) {
+        if (collected.length >= RECENT_MUSIC_TARGET) break;
+        const m = asMap(raw);
+        const hist = asMap(m.history);
+        const aid = toInt(hist.oid, toInt(m.aid));
+        if (aid <= 0 || seen.has(aid)) continue;
+        seen.add(aid);
+        const bvid = toStr(hist.bvid, toStr(m.bvid));
+        const video = Object.assign({}, hist, m, { aid: aid, bvid: bvid });
+        let tags = extractVideoTags(m);
+        if (!tags.length && !isMusicPartition(video)) {
+          tags = await fetchVideoTagsByAid(aid, bvid);
+        }
+        if (!isMusicRelated(video, tags)) continue;
+        collected.push({
+          track: dtoTrackFromHistory(m, aid, bvid),
+          viewAt: toInt(m.view_at),
+          seq: collected.length,
+        });
+      }
+      if (collected.length >= RECENT_MUSIC_TARGET) break;
+      const next = asMap(data.cursor);
+      if (toInt(next.max) <= 0 && toInt(next.view_at) <= 0) break;
+      cursor = { max: toInt(next.max), view_at: toInt(next.view_at) };
+    }
+  } catch (e) {
+    hostLog('最近在听：读取观看历史异常：' + msgOf(e));
+    return [];
+  }
+  collected.sort((a, b) => (b.viewAt - a.viewAt) || (a.seq - b.seq));
+  const maxCount = Math.min(RECENT_MUSIC_MAX, RECENT_MUSIC_TARGET);
+  const tracks = collected.slice(0, maxCount).map((x) => x.track);
+  if (!tracks.length) {
+    hostLog('最近在听：没有匹配的音乐历史');
+  } else {
+    hostLog('最近在听：读取 ' + pagesFetched + ' 页，返回 ' + tracks.length + ' 首音乐历史');
+  }
+  return tracks;
+}
+
 async function loginWithCookie(raw) {
   const text = toStr(raw);
   if (!text) throw new Error('请填写 Cookie');
@@ -1991,12 +2259,13 @@ async function dispatch(method, p) {
     }
     case 'stream.resolve': {
       const br = Math.max(1, i('br', 320000));
+      const requestedCid = i('cid');
       const ids = ints('ids');
       const out = {};
       let lastErr = null;
       for (const id of ids) {
         try {
-          out[String(id)] = await resolveStream(id, br);
+          out[String(id)] = await resolveStream(id, br, requestedCid);
         } catch (e) {
           hostLog('stream.resolve 失败 ' + id + '：' + msgOf(e));
           lastErr = e;
@@ -2009,10 +2278,11 @@ async function dispatch(method, p) {
     }
     case 'lyric.get': {
       const id = i('id');
-      const d = await ensureView(id);
-      const info = await fetchSubtitleInfo(d);
+      const binding = await resolveVideoBinding(id, i('cid'));
+      const info = await fetchSubtitleInfo(binding.video);
       const lines = info.lrc ? info.lrc.split('\n').length : 0;
-      hostLog('lyric.get ' + id + '：登录=' + (hasLoginCookie() ? '是' : '否')
+      hostLog('lyric.get ' + id + '：aid=' + binding.aid + ' bvid=' + binding.bvid
+        + ' cid=' + binding.cid + ' 登录=' + (hasLoginCookie() ? '是' : '否')
         + '，歌词行=' + lines + (info.message ? '，message=' + info.message : ''));
       return { lrc: info.lrc, translated: '', romaji: '', message: info.message || '' };
     }
@@ -2129,6 +2399,13 @@ async function dispatch(method, p) {
     case 'user.detail': {
       const data = await fetchUserCard(i('uid'));
       const card = asMap(data.card);
+      let recentSongs = [];
+      try {
+        recentSongs = await fetchRecentMusicSongs();
+      } catch (e) {
+        hostLog('最近在听：加载失败，返回空列表：' + msgOf(e));
+        recentSongs = [];
+      }
       return {
         userId: toInt(card.mid, i('uid')),
         nickname: toStr(card.name),
@@ -2141,7 +2418,7 @@ async function dispatch(method, p) {
         birthdayMs: 0,
         province: 0,
         city: 0,
-        recentSongs: [],
+        recentSongs: recentSongs,
       };
     }
     case 'user.level': {
