@@ -1,17 +1,17 @@
 /**
  * @id bilibili
  * @name 哔哩哔哩
- * @version 2026.12.24.3
+ * @version 2026.12.24.4
  * @description 哔哩哔哩在线源
  * @author ciaotanjiajun
- * @capabilities search,track,stream,mv,lyric,recommend,recommend.public,artist,chart,user,wiki,auth,auth.qr,auth.sms,auth.password,auth.cookie
+ * @capabilities search,track,stream,mv,lyric,recommend,recommend.public,artist,chart,user,user.follows,user.followers,user.events,wiki,auth,auth.qr,auth.sms,auth.password,auth.cookie
  * @updateUrl https://github.com/ciaotanjiajun/Music-Plugin-Bilibili/releases/latest/download/bilibili.js
  */
 
 // 插件版本号单一来源：头部的 @version 与 handshake 返回值都从 PLUGIN_VERSION 取。
 // 口径与主程序一致：正式版 YYYY.MM.DD（只有日期，发普通 GitHub Release）；
 // 测试/debug 版 YYYY.MM.DD.N（日期后加 .N，发 Pre-release；日期不递增，N 当天递增且不复用）。
-const PLUGIN_VERSION = '2026.12.24.3';
+const PLUGIN_VERSION = '2026.12.24.4';
 
 const API_HOST = 'https://api.bilibili.com';
 const PASSPORT_HOST = 'https://passport.bilibili.com';
@@ -61,6 +61,12 @@ const RECENT_MUSIC_TARGET = 20;
 const RECENT_MUSIC_MAX = 30;
 const HISTORY_PAGE_SIZE = 30;
 const VIDEO_TAG_CACHE_MAX = 500;
+// 关注 / 粉丝 / 动态列表：宿主通常一次请求 100 条；B 站关系接口每页最多 50 条，动态流每页约 12 条。
+const RELATION_PAGE_SIZE = 50;
+const RELATION_LIST_MAX = 100;
+const USER_EVENTS_MAX = 100;
+const USER_EVENTS_MAX_PAGES = 3;
+const DYNAMIC_FEED_FEATURES = 'itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote';
 
 // ---------------------------------------------------------------------------
 // 基础工具：UTF-8 / MD5（纯 JS，无任何宿主扩展依赖）
@@ -255,6 +261,7 @@ let viewCache = {};
 let viewCidCache = {};
 let artistNameCache = {};
 let videoTagCache = new Map();
+let dynamicCursorCache = new Map();
 
 function loadState() {
   state = musicHost.state && typeof musicHost.state === 'object'
@@ -2084,6 +2091,351 @@ async function fetchRecentMusicSongs() {
   return tracks;
 }
 
+// ---------------------------------------------------------------------------
+// 用户社交：关注 / 粉丝 / 动态与统计
+// ---------------------------------------------------------------------------
+
+function optionalInt(data, keys) {
+  const d = asMap(data);
+  for (const k of keys) {
+    if (!Object.prototype.hasOwnProperty.call(d, k)) continue;
+    const v = d[k];
+    if (v === undefined || v === null || v === '') continue;
+    if (typeof v === 'number' && isFinite(v)) return Math.trunc(v);
+    if (typeof v === 'string' && isFinite(Number(v))) return Math.trunc(Number(v));
+  }
+  return null;
+}
+
+async function resolveSocialUid(uid) {
+  let id = toInt(uid);
+  if (id > 0) return id;
+  if (!hasLoginCookie()) throw new Error('无效的用户 ID');
+  const acc = await fetchAccount();
+  id = toInt(acc && acc.userId);
+  if (!id) throw new Error('无效的用户 ID');
+  return id;
+}
+
+async function fetchRelationStat(uid) {
+  const id = toInt(uid);
+  if (!id) throw new Error('无效的用户 ID');
+  const r = await getJson('/x/relation/stat', { vmid: id });
+  if (toInt(r.code) !== 0 || !r.data) {
+    throw new Error('获取用户关系统计失败：' + apiMessage(r));
+  }
+  const d = asMap(r.data);
+  return {
+    mid: toInt(d.mid, id),
+    following: optionalInt(d, ['following']),
+    follower: optionalInt(d, ['follower', 'fans']),
+  };
+}
+
+async function fetchUserNavNum(uid) {
+  const id = toInt(uid);
+  if (!id) throw new Error('无效的用户 ID');
+  const r = await getJson('/x/space/navnum', { mid: id, web_location: '333.999' });
+  if (toInt(r.code) !== 0 || !r.data) {
+    throw new Error('获取用户投稿统计失败：' + apiMessage(r));
+  }
+  return asMap(r.data);
+}
+
+function relationListError(isFollowers, r) {
+  const noun = isFollowers ? '粉丝' : '关注';
+  const code = toInt(r && r.code, -1);
+  if (code === -101) return new Error('查看' + noun + '列表需要先登录哔哩哔哩账号');
+  if (code === 22115) return new Error(noun + '列表受对方隐私设置保护，无法查看');
+  if (code === 22007) return new Error('查看' + noun + '列表权限不足，仅本人登录后可查看');
+  if (code === -404) return new Error('未找到该用户的' + noun + '列表');
+  return new Error('获取' + noun + '列表失败：' + apiMessage(r));
+}
+
+function dtoRelationUser(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const u = asMap(raw);
+  const mid = optionalInt(u, ['mid', 'uid']);
+  return {
+    userId: mid === null ? 0 : mid,
+    nickname: toStr(u.uname, toStr(u.name)),
+    avatarUrl: fixUrl(toStr(u.face, toStr(u.avatar))),
+    signature: toStr(u.sign, toStr(u.signature)),
+  };
+}
+
+async function fetchRelationList(kind, uid, limit, offset) {
+  const isFollowers = kind === 'followers';
+  const noun = isFollowers ? '粉丝' : '关注';
+  if (!hasLoginCookie()) {
+    throw new Error('查看' + noun + '列表需要先登录哔哩哔哩账号');
+  }
+  const targetUid = await resolveSocialUid(uid);
+  const want = Math.max(1, Math.min(RELATION_LIST_MAX, toInt(limit, 30) || 30));
+  const start = Math.max(0, toInt(offset));
+  const ps = Math.min(RELATION_PAGE_SIZE, want);
+  let pn = Math.floor(start / ps) + 1;
+  let index = (pn - 1) * ps;
+  const items = [];
+  let total = null;
+  let pageCount = 0;
+  let statPromise = null;
+  if (start === 0) {
+    statPromise = fetchRelationStat(targetUid).catch((e) => {
+      hostLog(noun + '列表核对 relation/stat 失败：' + msgOf(e));
+      return null;
+    });
+  }
+  while (items.length < want && pageCount < 10) {
+    const params = { vmid: targetUid, pn: pn, ps: ps };
+    if (!isFollowers) params.order = 'desc';
+    const r = await getJson(isFollowers ? '/x/relation/followers' : '/x/relation/followings', params);
+    if (toInt(r.code, -1) !== 0) throw relationListError(isFollowers, r);
+    const data = asMap(r.data);
+    if (total === null && data.total !== undefined && data.total !== null) total = toInt(data.total);
+    const list = asList(data.list);
+    if (pageCount === 0 && list.length === 0 && total !== null && total > 0) {
+      throw new Error('获取' + noun + '列表失败：接口总数为 ' + total + ' 但当前页为空');
+    }
+    for (const raw of list) {
+      if (index >= start && items.length < want) {
+        const item = dtoRelationUser(raw);
+        if (item) items.push(item);
+      }
+      index++;
+    }
+    pageCount++;
+    if (items.length >= want) break;
+    if (list.length < ps) break;
+    if (total !== null && index >= total) break;
+    pn++;
+  }
+  if (statPromise) {
+    const stat = await statPromise;
+    if (stat) {
+      const statCount = isFollowers ? stat.follower : stat.following;
+      if (total !== null && statCount !== null && statCount !== total) {
+        hostLog(noun + '列表数量与 relation/stat 不一致：uid=' + targetUid
+          + ' total=' + total + ' stat=' + statCount);
+      } else {
+        hostLog(noun + '列表数量核对：uid=' + targetUid
+          + ' total=' + (total === null ? '未知' : total)
+          + ' stat=' + (statCount === null ? '未知' : statCount));
+      }
+    }
+  }
+  return items;
+}
+
+function dynamicEventText(raw) {
+  const item = asMap(raw);
+  const modules = asMap(item.modules);
+  const dyn = asMap(modules.module_dynamic);
+  const major = asMap(dyn.major);
+  const desc = asMap(dyn.desc);
+  const parts = [];
+  const seen = new Set();
+  const add = (v) => {
+    const text = toStr(v);
+    if (!text || seen.has(text)) return;
+    seen.add(text);
+    parts.push(text);
+  };
+  add(desc.text);
+  const opus = asMap(major.opus);
+  add(asMap(opus.summary).text);
+  add(opus.title);
+  const draw = asMap(major.draw);
+  add(draw.text);
+  const article = asMap(major.article);
+  add(article.title);
+  add(article.desc);
+  const archive = asMap(major.archive);
+  add(archive.title);
+  add(archive.desc);
+  const common = asMap(major.common);
+  add(common.title);
+  add(common.desc);
+  const pgc = asMap(major.pgc);
+  add(pgc.title);
+  add(pgc.desc);
+  const music = asMap(major.music);
+  add(music.title);
+  add(music.desc);
+  const live = asMap(major.live);
+  add(live.title);
+  add(live.desc);
+  const medialist = asMap(major.medialist);
+  add(medialist.title);
+  add(medialist.desc);
+  const ugc = asMap(major.ugc_season);
+  add(ugc.title);
+  add(ugc.desc);
+  return parts.join('\n');
+}
+
+function dynamicEventImages(raw) {
+  const item = asMap(raw);
+  const modules = asMap(item.modules);
+  const dyn = asMap(modules.module_dynamic);
+  const major = asMap(dyn.major);
+  const out = [];
+  const seen = new Set();
+  const add = (v) => {
+    let s = '';
+    if (typeof v === 'string') s = v;
+    else if (v && typeof v === 'object') {
+      s = toStr(v.url, toStr(v.cover, toStr(v.src)));
+    } else s = toStr(v);
+    const url = fixUrl(s);
+    if (!url || seen.has(url)) return;
+    seen.add(url);
+    out.push(url);
+  };
+  const opus = asMap(major.opus);
+  for (const rawPic of asList(opus.pics)) {
+    const pic = asMap(rawPic);
+    const nested = asMap(pic.pic);
+    const remote = asMap(nested.remote);
+    add(toStr(pic.url, toStr(nested.url, toStr(remote.url))));
+  }
+  const draw = asMap(major.draw);
+  for (const rawIt of asList(draw.items)) {
+    const it = asMap(rawIt);
+    const inner = asMap(it.item);
+    add(toStr(it.src, toStr(inner.src, toStr(it.url))));
+  }
+  const article = asMap(major.article);
+  for (const cover of asList(article.covers)) add(cover);
+  add(article.cover);
+  add(asMap(major.archive).cover);
+  add(asMap(major.common).cover);
+  add(asMap(major.pgc).cover);
+  add(asMap(major.music).cover);
+  add(asMap(major.live).cover);
+  add(asMap(major.medialist).cover);
+  add(asMap(major.ugc_season).cover);
+  return out;
+}
+
+function dtoDynamicEvent(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const item = asMap(raw);
+  if (Object.keys(item).length === 0) return null;
+  const modules = asMap(item.modules);
+  const author = asMap(modules.module_author);
+  return {
+    id: toStr(item.id_str, toStr(item.id)),
+    type: toStr(item.type),
+    text: dynamicEventText(item),
+    timeMs: toInt(author.pub_ts) * 1000,
+    imageUrls: dynamicEventImages(item),
+  };
+}
+
+function dynamicCursorKey(uid, offset) {
+  return String(uid) + ':' + String(offset);
+}
+
+function dynamicErrorMessage(r) {
+  const code = toInt(r && r.code, -1);
+  if (code === -101) return '查看用户动态需要先登录哔哩哔哩账号';
+  if (code === -404) return '未找到该用户或动态已不可见';
+  if (code === 22115) return '该用户的动态受隐私设置保护，无法查看';
+  return '获取用户动态失败：' + apiMessage(r);
+}
+
+async function fetchDynamicPage(uid, cursor) {
+  return await getJson('/x/polymer/web-dynamic/v1/feed/space', {
+    host_mid: uid,
+    offset: cursor,
+    timezone_offset: -480,
+    features: DYNAMIC_FEED_FEATURES,
+  });
+}
+
+async function fetchUserEvents(uid, limit, offset) {
+  const targetUid = toInt(uid);
+  if (!targetUid) throw new Error('无效的用户 ID');
+  const want = Math.max(1, Math.min(USER_EVENTS_MAX, toInt(limit, 30) || 30));
+  const start = Math.max(0, toInt(offset));
+  const items = [];
+  let pageStart = 0;
+  let cursor = '';
+  let bestOffset = -1;
+  const prefix = String(targetUid) + ':';
+  for (const entry of dynamicCursorCache.entries()) {
+    const key = String(entry[0]);
+    if (key.indexOf(prefix) !== 0) continue;
+    const off = toInt(key.slice(prefix.length), -1);
+    if (off >= 0 && off <= start && off > bestOffset) {
+      bestOffset = off;
+      pageStart = off;
+      cursor = String(entry[1]);
+    }
+  }
+  let pageCount = 0;
+  let globalIndex = pageStart;
+  while (items.length < want && pageCount < USER_EVENTS_MAX_PAGES) {
+    let r;
+    try {
+      r = await fetchDynamicPage(targetUid, cursor);
+    } catch (e) {
+      if (pageCount === 0) throw new Error('获取用户动态失败：' + msgOf(e));
+      hostLog('用户动态：后续分页失败，返回已获取的 ' + items.length + ' 条：' + msgOf(e));
+      break;
+    }
+    if (toInt(r.code, -1) !== 0) {
+      if (pageCount === 0) throw new Error(dynamicErrorMessage(r));
+      hostLog('用户动态：后续分页返回 code=' + toInt(r.code, -1) + ' ' + apiMessage(r)
+        + '，返回已获取的 ' + items.length + ' 条');
+      break;
+    }
+    let data = asMap(r.data);
+    let pageItems = asList(data.items);
+    // 首屏偶发风控会返回 code=0 的空列表；重试一次再认定确实没有动态。
+    if (pageCount === 0 && pageStart === 0 && start === 0
+      && pageItems.length === 0 && data.has_more !== true) {
+      try {
+        const retry = await fetchDynamicPage(targetUid, '');
+        if (toInt(retry.code) === 0) {
+          const retryData = asMap(retry.data);
+          const retryItems = asList(retryData.items);
+          if (retryItems.length > 0) {
+            r = retry;
+            data = retryData;
+            pageItems = retryItems;
+          }
+        }
+      } catch (e) {
+        hostLog('用户动态：首屏空列表重试失败：' + msgOf(e));
+      }
+    }
+    if (pageCount === 0 && pageStart === 0 && start === 0 && pageItems.length === 0) {
+      return [];
+    }
+    const nextOffset = globalIndex + pageItems.length;
+    const nextCursor = toStr(data.offset);
+    const hasMore = data.has_more === true;
+    if (hasMore && nextCursor && pageItems.length > 0) {
+      if (dynamicCursorCache.size > 200) dynamicCursorCache.clear();
+      dynamicCursorCache.set(dynamicCursorKey(targetUid, nextOffset), nextCursor);
+    }
+    for (const raw of pageItems) {
+      const idx = globalIndex++;
+      if (idx < start) continue;
+      const ev = dtoDynamicEvent(raw);
+      if (ev) items.push(ev);
+      if (items.length >= want) break;
+    }
+    pageCount++;
+    if (items.length >= want || !hasMore || !nextCursor || pageItems.length === 0) break;
+    cursor = nextCursor;
+    pageStart = globalIndex;
+  }
+  return items;
+}
+
 async function loginWithCookie(raw) {
   const text = toStr(raw);
   if (!text) throw new Error('请填写 Cookie');
@@ -2186,7 +2538,8 @@ async function pollQrLogin(key) {
 
 const CAPABILITIES = [
   'search', 'track', 'stream', 'mv', 'lyric', 'recommend', 'recommend.public',
-  'artist', 'chart', 'user', 'wiki', 'auth', 'auth.qr', 'auth.sms', 'auth.password', 'auth.cookie',
+  'artist', 'chart', 'user', 'user.follows', 'user.followers', 'user.events',
+  'wiki', 'auth', 'auth.qr', 'auth.sms', 'auth.password', 'auth.cookie',
 ];
 
 function pageResult(items, total, offset, limit, hasMore) {
@@ -2397,29 +2750,46 @@ async function dispatch(method, p) {
     case 'auth.logout':
       return await logoutAccount();
     case 'user.detail': {
-      const data = await fetchUserCard(i('uid'));
+      const uid = i('uid');
+      const data = await fetchUserCard(uid);
       const card = asMap(data.card);
-      let recentSongs = [];
-      try {
-        recentSongs = await fetchRecentMusicSongs();
-      } catch (e) {
-        hostLog('最近在听：加载失败，返回空列表：' + msgOf(e));
-        recentSongs = [];
-      }
-      return {
-        userId: toInt(card.mid, i('uid')),
+      const results = await Promise.all([
+        fetchRelationStat(uid).catch((e) => {
+          hostLog('用户关系统计：加载失败，回退卡片数据：' + msgOf(e));
+          return null;
+        }),
+        fetchUserNavNum(uid).catch((e) => {
+          hostLog('用户投稿统计：加载失败，不返回 eventCount：' + msgOf(e));
+          return null;
+        }),
+        fetchRecentMusicSongs().catch((e) => {
+          hostLog('最近在听：加载失败，返回空列表：' + msgOf(e));
+          return [];
+        }),
+      ]);
+      const stat = results[0];
+      const nav = results[1];
+      const recentSongs = results[2];
+      const follows = stat && stat.following !== null ? stat.following : toInt(card.attention);
+      const followeds = stat && stat.follower !== null
+        ? stat.follower : toInt(card.fans, toInt(data.follower));
+      const eventCount = nav ? optionalInt(nav, ['opus', 'upos', 'dynamic']) : null;
+      const detail = {
+        userId: toInt(card.mid, uid),
         nickname: toStr(card.name),
         avatarUrl: fixUrl(card.face),
         signature: toStr(card.sign),
-        follows: toInt(card.attention),
-        followeds: toInt(card.fans, toInt(data.follower)),
-        eventCount: 0,
+        follows: follows,
+        followeds: followeds,
         listenSongs: 0,
         birthdayMs: 0,
         province: 0,
         city: 0,
         recentSongs: recentSongs,
       };
+      // 只有从 /x/space/navnum 拿到真实动态数时才写 eventCount，不用 0 伪装未知值。
+      if (eventCount !== null) detail.eventCount = eventCount;
+      return detail;
     }
     case 'user.level': {
       let level = 0;
@@ -2431,10 +2801,15 @@ async function dispatch(method, p) {
       return { level: level, progress: 0, listenSongs: 0, nextPlayCount: 0 };
     }
     case 'user.follows':
-      return [];
+      return await fetchRelationList('followings', i('uid'), i('limit', 30), i('offset'));
+    case 'user.followers':
+      return await fetchRelationList('followers', i('uid'), i('limit', 30), i('offset'));
+    case 'user.events':
+      return await fetchUserEvents(i('uid'), i('limit', 30), i('offset'));
     case 'user.subscribedArtists':
+      throw new Error('哔哩哔哩没有关注歌手订阅数据，暂不支持');
     case 'user.subscribedAlbums':
-      return [];
+      throw new Error('哔哩哔哩没有专辑订阅数据，暂不支持');
 
     // ---------------- 评论 ----------------
     case 'comments.get': {

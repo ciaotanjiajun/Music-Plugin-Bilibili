@@ -127,6 +127,9 @@ test('handshake 声明登录能力，不声明每日推荐与 FM', async () => {
   assert.ok(!hs.capabilities.includes('fm'));
   assert.ok(hs.capabilities.includes('recommend'));
   assert.ok(hs.capabilities.includes('chart'));
+  assert.ok(hs.capabilities.includes('user.follows'));
+  assert.ok(hs.capabilities.includes('user.followers'));
+  assert.ok(hs.capabilities.includes('user.events'));
   await assert.rejects(
     () => ctx.plugin.dispatch('recommend.fm', {}),
     /哔哩哔哩没有私人FM/,
@@ -774,4 +777,276 @@ test('recommend.daily：每日推荐统一复用 isMusicRelated，保留标签�
   }));
   const list = await ctx.plugin.dispatch('recommend.daily', {});
   assert.deepEqual(list.map((item) => item.id).sort((a, b) => a - b), [4001, 4003]);
+});
+
+test('user.detail：关系统计取 relation/stat，动态数取 navnum，缺失时不伪造 eventCount', async () => {
+  const route = {
+    '/x/web-interface/card': async () => jsonResponse({
+      code: 0,
+      data: {
+        card: { mid: 20001, name: '统计用户', face: '//face.jpg', sign: '签名', attention: 1, fans: 2 },
+        follower: 2,
+      },
+    }),
+    '/x/relation/stat': async ({ url }) => jsonResponse({
+      code: 0,
+      data: { mid: Number(url.searchParams.get('vmid')), following: 5, follower: 6 },
+    }),
+    '/x/space/navnum': async ({ url }) => jsonResponse({
+      code: 0,
+      data: { mid: Number(url.searchParams.get('mid')), opus: 42, video: 3 },
+    }),
+  };
+  const ctx = createPlugin(baseHandler(route));
+  const detail = await ctx.plugin.dispatch('user.detail', { uid: 20001 });
+  assert.equal(detail.follows, 5);
+  assert.equal(detail.followeds, 6);
+  assert.equal(detail.eventCount, 42);
+
+  const noCountCtx = createPlugin(baseHandler(Object.assign({}, route, {
+    '/x/relation/stat': async () => jsonResponse({ code: -400, message: '请求错误' }),
+    '/x/space/navnum': async () => jsonResponse({ code: -400, message: '请求错误' }),
+  })));
+  const fallback = await noCountCtx.plugin.dispatch('user.detail', { uid: 20001 });
+  assert.equal(fallback.follows, 1, 'relation/stat 失败时回退卡片关注数');
+  assert.equal(fallback.followeds, 2, 'relation/stat 失败时回退卡片粉丝数');
+  assert.equal(Object.prototype.hasOwnProperty.call(fallback, 'eventCount'), false,
+    '拿不到真实动态数时不应返回硬编码 0');
+  assert.match(noCountCtx.logs.join('\n'), /不返回 eventCount/);
+});
+
+test('user.follows：调用关注接口、映射 SourceUserInfo、换算分页并与 relation/stat 核对', async () => {
+  const calls = [];
+  const makeUsers = (start, count) => Array.from({ length: count }, (_, i) => ({
+    mid: start + i,
+    uname: 'UP' + (start + i),
+    face: '//i0.hdslb.com/face' + (start + i) + '.jpg',
+    sign: '签名' + (start + i),
+  }));
+  const ctx = createPlugin(baseHandler({
+    '/x/relation/stat': async ({ url }) => jsonResponse({
+      code: 0,
+      data: { mid: Number(url.searchParams.get('vmid')), following: 120, follower: 8 },
+    }),
+    '/x/relation/followings': async ({ url }) => {
+      const params = Object.fromEntries(url.searchParams.entries());
+      calls.push(params);
+      const pn = Number(params.pn);
+      const ps = Number(params.ps);
+      const start = (pn - 1) * ps + 1;
+      const count = pn === 1 ? ps : Math.max(0, Math.min(ps, 120 - (pn - 1) * ps));
+      return jsonResponse({
+        code: 0,
+        data: { total: 120, list: makeUsers(start, count) },
+      });
+    },
+  }), { cookies: { SESSDATA: 'social-sess', buvid3: 'B3TEST', b_nut: '1' } });
+
+  const list = await ctx.plugin.dispatch('user.follows', { uid: 10001, limit: 100, offset: 0 });
+  assert.equal(list.length, 100, '宿主一次请求 100 条时应跨两页填满');
+  assert.deepEqual(calls.map((c) => c.pn), ['1', '2']);
+  assert.ok(calls.every((c) => c.ps === '50' && c.vmid === '10001' && c.order === 'desc'));
+  assert.deepEqual(list[0], {
+    userId: 1,
+    nickname: 'UP1',
+    avatarUrl: 'https://i0.hdslb.com/face1.jpg',
+    signature: '签名1',
+  });
+  assert.equal(list[99].userId, 100);
+  assert.match(ctx.logs.join('\n'), /关注列表数量核对：uid=10001 total=120 stat=120/);
+  assert.ok(ctx.logs.every((line) => !line.includes('social-sess')));
+});
+
+test('user.followers：调用粉丝接口，分页换算正确，不拿关注列表冒充', async () => {
+  const calls = [];
+  const paths = [];
+  const ctx = createPlugin(baseHandler({
+    '/x/relation/stat': async () => jsonResponse({
+      code: 0,
+      data: { mid: 10001, following: 9, follower: 35 },
+    }),
+    '/x/relation/followings': async () => {
+      throw new Error('不应调用关注列表接口');
+    },
+    '/x/relation/followers': async ({ url }) => {
+      paths.push(url.pathname);
+      const params = Object.fromEntries(url.searchParams.entries());
+      calls.push(params);
+      const pn = Number(params.pn);
+      const ps = Number(params.ps);
+      return jsonResponse({
+        code: 0,
+        data: {
+          total: 35,
+          list: [{
+            mid: 700 + pn * 10 + 1,
+            uname: '粉丝' + pn,
+            face: '//i0.hdslb.com/fan' + pn + '.jpg',
+            sign: '粉丝签名' + pn,
+          }],
+        },
+      });
+    },
+  }), { cookies: { SESSDATA: 'social-sess', buvid3: 'B3TEST', b_nut: '1' } });
+  const list = await ctx.plugin.dispatch('user.followers', { uid: 10001, limit: 20, offset: 20 });
+  assert.deepEqual(paths, ['/x/relation/followers']);
+  assert.deepEqual(calls[0], { vmid: '10001', pn: '2', ps: '20' });
+  assert.equal(list.length, 1);
+  assert.equal(list[0].userId, 721);
+  assert.equal(list[0].nickname, '粉丝2');
+  assert.equal(list[0].avatarUrl, 'https://i0.hdslb.com/fan2.jpg');
+  assert.equal(list[0].signature, '粉丝签名2');
+});
+
+test('user.follows / user.followers：未登录、隐私限制、接口失败都抛明确错误而不是空数组', async () => {
+  const anon = createPlugin(baseHandler());
+  await assert.rejects(
+    () => anon.plugin.dispatch('user.follows', { uid: 10001, limit: 30, offset: 0 }),
+    /查看关注列表需要先登录哔哩哔哩账号/,
+  );
+  await assert.rejects(
+    () => anon.plugin.dispatch('user.followers', { uid: 10001, limit: 30, offset: 0 }),
+    /查看粉丝列表需要先登录哔哩哔哩账号/,
+  );
+
+  const privacy = createPlugin(baseHandler({
+    '/x/relation/followings': async () => jsonResponse({ code: 22115, message: '隐私设置' }),
+    '/x/relation/followers': async () => jsonResponse({ code: 22115, message: '隐私设置' }),
+  }), { cookies: { SESSDATA: 'social-sess', buvid3: 'B3TEST', b_nut: '1' } });
+  await assert.rejects(
+    () => privacy.plugin.dispatch('user.follows', { uid: 10001 }),
+    /关注列表受对方隐私设置保护，无法查看/,
+  );
+  await assert.rejects(
+    () => privacy.plugin.dispatch('user.followers', { uid: 10001 }),
+    /粉丝列表受对方隐私设置保护，无法查看/,
+  );
+
+  const expired = createPlugin(baseHandler({
+    '/x/relation/followings': async () => jsonResponse({ code: -101, message: '账号未登录' }),
+  }), { cookies: { SESSDATA: 'expired', buvid3: 'B3TEST', b_nut: '1' } });
+  await assert.rejects(
+    () => expired.plugin.dispatch('user.follows', { uid: 10001 }),
+    /查看关注列表需要先登录哔哩哔哩账号/,
+  );
+
+  const broken = createPlugin(baseHandler({
+    '/x/relation/stat': async () => jsonResponse({ code: 0, data: { mid: 10001, following: 2, follower: 2 } }),
+    '/x/relation/followers': async () => jsonResponse({ code: 0, data: { total: 2, list: [] } }),
+  }), { cookies: { SESSDATA: 'social-sess', buvid3: 'B3TEST', b_nut: '1' } });
+  await assert.rejects(
+    () => broken.plugin.dispatch('user.followers', { uid: 10001 }),
+    /接口总数为 2 但当前页为空/,
+  );
+});
+
+test('user.events：映射 SourceEvent、按 offset 分页并缓存游标', async () => {
+  const calls = [];
+  const eventItem = (id, type, modules) => ({
+    id_str: String(id),
+    type: type,
+    modules: modules,
+  });
+  const page1 = [
+    eventItem(101, 'DYNAMIC_TYPE_AV', {
+      module_author: { pub_ts: '1700000000' },
+      module_dynamic: {
+        desc: { text: '视频动态' },
+        major: { archive: { title: '视频动态', desc: '视频动态', cover: '//i0.hdslb.com/v.jpg' } },
+      },
+    }),
+    eventItem(102, 'DYNAMIC_TYPE_DRAW', {
+      module_author: { pub_ts: 1700000100 },
+      module_dynamic: {
+        major: {
+          type: 'MAJOR_TYPE_OPUS',
+          opus: {
+            summary: { text: '图文动态' },
+            pics: [
+              { url: 'http://i0.hdslb.com/p1.jpg' },
+              { url: '//i0.hdslb.com/p2.jpg' },
+            ],
+          },
+        },
+      },
+    }),
+  ];
+  const page2 = [
+    eventItem(103, 'DYNAMIC_TYPE_ARTICLE', {
+      module_author: { pub_ts: '1700000200' },
+      module_dynamic: {
+        major: {
+          article: {
+            title: '专栏标题',
+            desc: '专栏摘要',
+            covers: ['//i0.hdslb.com/a.jpg'],
+          },
+        },
+      },
+    }),
+  ];
+  const ctx = createPlugin(baseHandler({
+    '/x/polymer/web-dynamic/v1/feed/space': async ({ url }) => {
+      calls.push(Object.fromEntries(url.searchParams.entries()));
+      const offset = url.searchParams.get('offset') || '';
+      if (!offset) {
+        return jsonResponse({
+          code: 0,
+          data: { items: page1, has_more: true, offset: 'cursor-2' },
+        });
+      }
+      return jsonResponse({
+        code: 0,
+        data: { items: page2, has_more: false, offset: '' },
+      });
+    },
+  }));
+
+  const events = await ctx.plugin.dispatch('user.events', { uid: 208259, limit: 10, offset: 0 });
+  assert.equal(events.length, 3);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].host_mid, '208259');
+  assert.equal(calls[0].offset, '');
+  assert.equal(calls[1].offset, 'cursor-2');
+  assert.ok(calls[0].features.includes('itemOpusStyle'));
+  assert.deepEqual(events[0], {
+    id: '101',
+    type: 'DYNAMIC_TYPE_AV',
+    text: '视频动态',
+    timeMs: 1700000000000,
+    imageUrls: ['https://i0.hdslb.com/v.jpg'],
+  });
+  assert.equal(events[1].text, '图文动态');
+  assert.deepEqual(events[1].imageUrls, [
+    'https://i0.hdslb.com/p1.jpg',
+    'https://i0.hdslb.com/p2.jpg',
+  ]);
+  assert.equal(events[2].id, '103');
+  assert.equal(events[2].text, '专栏标题\n专栏摘要');
+  assert.deepEqual(events[2].imageUrls, ['https://i0.hdslb.com/a.jpg']);
+
+  const secondPage = await ctx.plugin.dispatch('user.events', { uid: 208259, limit: 10, offset: 2 });
+  assert.deepEqual(secondPage.map((e) => e.id), ['103']);
+  assert.equal(calls.length, 3, '命中游标缓存后只请求目标页');
+  assert.equal(calls[2].offset, 'cursor-2');
+});
+
+test('user.events：接口错误抛明确错误；订阅歌手与专辑不再返回空数组占位', async () => {
+  const failed = createPlugin(baseHandler({
+    '/x/polymer/web-dynamic/v1/feed/space': async () => jsonResponse({ code: -404, message: '啥都木有' }),
+  }));
+  await assert.rejects(
+    () => failed.plugin.dispatch('user.events', { uid: 208259, limit: 10, offset: 0 }),
+    /未找到该用户或动态已不可见/,
+  );
+
+  const unsupported = createPlugin(baseHandler());
+  await assert.rejects(
+    () => unsupported.plugin.dispatch('user.subscribedArtists', { limit: 30, offset: 0 }),
+    /暂不支持/,
+  );
+  await assert.rejects(
+    () => unsupported.plugin.dispatch('user.subscribedAlbums', { limit: 30, offset: 0 }),
+    /暂不支持/,
+  );
 });

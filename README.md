@@ -29,6 +29,7 @@
 - **免登录可用 + 可选登录**：无需账号即可搜索、取流播放、浏览榜单、评论与百科；登录开放「扫码 | 短信验证码 | 账号密码 | Cookie（`SESSDATA`）」四种方式，登录后可读到账号昵称 / 头像 / 会员态、最近在听与字幕歌词；收藏夹、歌单管理、红心、发评论等能力仍不宣称。
 - **在线搜索**：搜索不再限制 `tids=3`，允许全站检索视频后统一用 `isMusicRelated` 过滤：音乐分区「`tid / tid_v2 / tname`」直接通过，非音乐分区则检查视频标签是否包含音乐关键词「音乐 | 歌曲 | 翻唱 | 纯音乐 | 演奏 | 乐器 | 说唱 | RAP | 摇滚 | 民谣 | 古风 | VOCALOID | BGM | OST | MV | LIVE | REMIX | DJ 等」；搜索接口返回 `tag` 时优先使用，缺失时按 `bvid` 补查标签接口并按 `aid` 内存缓存，保持接口原始顺序；UP 主「作为歌手」独立检索，支持分页；搜索歌单 | 播客 | 用户结果为空，不伪造数据。
 - **最近在听**：`user.detail` 的 `recentSongs` 读取当前登录账号的 B 站观看历史「`/x/web-interface/history/cursor`，最多 2 页、最近 20 首」，按 `history.oid` 映射 `aid`，读取 `bvid / title / cover / duration / author_name / author_mid / view_at`，经 `isMusicRelated` 过滤掉非音乐视频，按 `aid` 去重并按最近观看顺序返回；标签通过 `/x/tag/archive/tags?bvid=` 获取并按 `aid` 缓存；未登录、接口失败或没有音乐历史时返回空列表并记录日志，不影响账号资料加载。
+- **关注 | 粉丝 | 动态**：`user.follows` 调用真实关注列表接口 `/x/relation/followings`，按 `uid / limit / offset` 换算 `pn / ps` 与 `order=desc`「单次最多 50 条，宿主请求 100 条时自动跨页」，映射 `SourceUserInfo` 的 `userId / nickname / avatarUrl / signature`；`user.followers` 调用 `/x/relation/followers`，同样映射并处理分页；两个方法与 `/x/relation/stat` 的 `following / follower` 核对并记录日志，未登录、隐私限制或接口失败都抛明确错误，不用空数组占位。`user.events` 调用 `/x/polymer/web-dynamic/v1/feed/space` 读取真实用户动态，映射 `SourceEvent` 的 `id / type / text / timeMs / imageUrls`，按数字 `offset` 分页并缓存游标；`user.detail` 的 `follows / followeds` 取自 `/x/relation/stat`，`eventCount` 取自 `/x/space/navnum` 的真实动态数「`opus`」，拿不到时省略该字段而不硬编码 0；`user.subscribedArtists / user.subscribedAlbums` 因 B 站没有订阅歌手或专辑数据，明确抛不支持错误。
 - **播放取流**：先走无签名 `bvid + cid` 请求 `/x/player/playurl`「不依赖 WBI 签名，避开 -352 风控」取 DASH 音轨，按音质优先级「`30280 / 30232 / 30216` 与码率」选流，并按域名优先级在 `baseUrl / backupUrl` 里挑候选地址「`bilivideo / hdslb` 优先、Akamai 镜像靠后」；没有 DASH 音轨时回退 `durl` 与 `platform=html5` 整段 mp4，无签名接口失败再回退 WBI playurl；详情统一走无签名 `view`，失败才回退 WBI。自动附带 `User-Agent` 与 `Referer` 请求头。取流失败时把可读文案抛给宿主展示——「该视频不可见（可能已失效、审核中或仅 UP 主可见）」「该视频为充电专属视频，需给 UP 主充电后才能观看」「该视频为付费内容，暂不支持播放」「该视频受地区限制，无法播放」「该视频没有可用的音频流 | 可能受版权限制、需要大会员或充电专属」，单曲失败不再静默返回空。
 - **风控处理**：首次调用 `finger/spi` 获取并持久化 `buvid3 / buvid4 / b_nut`，并用生成的指纹载荷调用一次 `ExClimbWuzhi` 激活 `buvid`；遇到 HTTP 412 或 code `-412 / -352` 自动刷新 `buvid` 与 WBI 密钥后重试一次；WBI `img_key / sub_key` 从 `/x/web-interface/nav` 获取，按 mixin 表生成 32 位签名 key，缓存 8 小时。
 - **账号登录**：声明 `auth / auth.qr / auth.sms / auth.password / auth.cookie` 能力——网页扫码登录「`qrcode/generate` + `qrcode/poll`」并回写 `SESSDATA / bili_jct` 等 Cookie 到本机 `state.json`；短信验证码登录「`sms/send` + `login/sms`」由插件保存 `captcha_key`；账号密码登录「`web/key` 取 RSA 公钥，`web/login` 提交 `hash + 密码` 的 RSA 加密值」；Cookie 登录直接粘贴含 `SESSDATA` 的 Cookie 串「或只填 `SESSDATA`」，先经 `nav` 校验有效再落盘。遇到极验人机验证、风控或额外验证时返回可读提示并引导改用扫码或 Cookie。`auth.cookie.help` 返回 `mode: single`、`fields: ['SESSDATA']`、中英文并列的开发者工具获取步骤与 `SESSDATA` 示例 placeholder；`auth.cookie.export` 已登录返回 `{ cookie }` 完整 Cookie 字符串、未登录报「当前未登录，无法导出 Cookie」；退出登录调用 `login/exit/v2` 并清空插件内登录 Cookie，只保留 `buvid` 设备指纹；所有日志均不打印完整 Cookie。
@@ -49,7 +50,7 @@
 
 说明：
 
-- 当前源码：[`plugins/bilibili/plugin.js`](plugins/bilibili/plugin.js)，`@capabilities`：`search, track, stream, mv, lyric, recommend, recommend.public, artist, chart, user, wiki, auth, auth.qr, auth.sms, auth.password, auth.cookie`；不声明 `recommend.daily` 与 `fm`，发现页暂不展示每日推荐与私人 FM。
+- 当前源码：[`plugins/bilibili/plugin.js`](plugins/bilibili/plugin.js)，`@capabilities`：`search, track, stream, mv, lyric, recommend, recommend.public, artist, chart, user, user.follows, user.followers, user.events, wiki, auth, auth.qr, auth.sms, auth.password, auth.cookie`；不声明 `recommend.daily` 与 `fm`，发现页暂不展示每日推荐与私人 FM；账号页关注 | 粉丝列表与用户动态使用真实接口，动态总数来自 B 站投稿统计。
 - 插件分正式版 | 测试版双通道，随宿主「设置 → 更新渠道」切换；稳定版只接收正式版本，测试版可额外接收测试版更新。
 - 音轨实际可用清晰度取决于视频本身与 B 站返回的 DASH 音轨；需要登录才可看的视频或字幕不会绕开限制。
 
@@ -64,7 +65,7 @@
 
 - 单文件 JavaScript，头部 JSDoc 声明 `@id` | `@name` | `@version` | `@description` | `@author` | `@capabilities` | `@updateUrl`；
 - 导出 `module.exports = { dispatch(method, params) }`；
-- 当前 `bilibili` 插件实现的方法：`handshake`、`search.tracks` | `search.artists`「`search.users` | `search.playlists` | `search.podcastShows` 返回空」、`track.detail`、`stream.resolve`、`mv.detail`、`lyric.get`、`track.wiki`、`recommend.daily`「方法保留但不声明能力」 | `recommend.fm`「明确不支持」 | `recommend.playlists`、`playlist.hot` | `playlist.get`、`charts.list`、`artist.detail` | `artist.songs`、`comments.get`「`comments.add` | `comments.delete` 明确提示不支持」、`auth.state` | `auth.account` | `auth.cookie.help` | `auth.cookie.export` | `auth.qr.create` | `auth.qr.poll` | `auth.sms.send` | `auth.login.sms` | `auth.login.phone` | `auth.login.cookie` | `auth.logout`、`user.detail` | `user.level`、`shutdown` 等；
+- 当前 `bilibili` 插件实现的方法：`handshake`、`search.tracks` | `search.artists`「`search.users` | `search.playlists` | `search.podcastShows` 返回空」、`track.detail`、`stream.resolve`、`mv.detail`、`lyric.get`、`track.wiki`、`recommend.daily`「方法保留但不声明能力」 | `recommend.fm`「明确不支持」 | `recommend.playlists`、`playlist.hot` | `playlist.get`、`charts.list`、`artist.detail` | `artist.songs`、`comments.get`「`comments.add` | `comments.delete` 明确提示不支持」、`auth.state` | `auth.account` | `auth.cookie.help` | `auth.cookie.export` | `auth.qr.create` | `auth.qr.poll` | `auth.sms.send` | `auth.login.sms` | `auth.login.phone` | `auth.login.cookie` | `auth.logout`、`user.detail` | `user.level`、`user.follows` | `user.followers` | `user.events`、`user.subscribedArtists` | `user.subscribedAlbums`「明确不支持」、`shutdown` 等；
 - 完整协议与宿主 API 见主程序仓库的 [`docs/PLUGIN_PROTOCOL.md`](https://github.com/ciaotanjiajun/Music/blob/main/docs/PLUGIN_PROTOCOL.md)。
 - 第三方可以按同一协议自写在线源插件，通过宿主插件页导入即可运行。
 
@@ -72,7 +73,7 @@
 
 推送 `main` 后由 GitHub Actions 自动发布，产物为 `bilibili.js`「内容与 `plugins/bilibili/plugin.js` 完全一致」。正式版发布为普通 Release，测试版发布为 Pre-release；宿主的「检查更新」与「一键更新」只接收正式版本。测试版仅供手动下载与测试，不进入正式版在线更新通道。
 
-版本规则：正式版只使用实际发布当天日期 `YYYY.MM.DD`，一天最多一版；测试版固定使用当天日期加 `.N`「`YYYY.MM.DD.N`」，日期不随测试序号递增，`N` 当天递增且不复用。`2026.12.24` 当天正式版为 `2026.12.24`，测试版依次为 `2026.12.24.1`、`2026.12.24.2`、`2026.12.24.3`；下一次正式版最早为 `2026.12.25`。
+版本规则：正式版只使用实际发布当天日期 `YYYY.MM.DD`，一天最多一版；测试版固定使用当天日期加 `.N`「`YYYY.MM.DD.N`」，日期不随测试序号递增，`N` 当天递增且不复用。`2026.12.24` 当天正式版为 `2026.12.24`，测试版依次为 `2026.12.24.1`、`2026.12.24.2`、`2026.12.24.3`、`2026.12.24.4`；下一次正式版最早为 `2026.12.25`。
 
 > 自 `2026.12.20.8` 起不再发布音乐榜封面资产：仓库内 `assets/rank_cover.jpg` 已移除，`charts.list` 与伪歌单详情的 `coverUrl` 返回空字符串，由软件侧统一回退显示软件应用图标。历史遗留的 `bilibili-cover` Pre-release 不再更新。
 
@@ -81,6 +82,7 @@
 - **字幕需登录**：B 站歌词来自视频 CC 或 AI 字幕，统一走 WBI 签名 `/x/player/wbi/v2` 并绑定当前视频 `bvid + aid + cid`；匿名状态下接口通常不下发字幕列表「`need_login_subtitle`」或列表为空，登录后（扫码 / 短信 / 密码 / Cookie）插件会带登录 Cookie 请求并优先选择 `lan` 含 `zh` 的人工字幕、其次 AI 字幕；确实没有字幕的视频 `lyric.get` 返回空 `lrc`，未登录时 `message` 为「登录后可获取视频字幕歌词」，已登录时为「该视频没有字幕，暂无歌词」，插件日志记录接口、status、绑定信息与选中字幕信息，不伪造内容，也不使用需宿主 gRPC 的额外兜底。
 - **MV 清晰度与取流**：`mv.detail` 走 `platform=html5` 单文件 mp4 通道「保证不分轨、单条直链可播」，B 站该通道最高通常为 720P；需要大会员 / 付费 / 充电专属 / 地区限制的视频取不到 `durl`，会抛出明确错误文案；多段 `durl` 时只取第 1 段。播放器拉流需带 `mv.detail` 返回的 `headers`「`User-Agent` + 视频页 `Referer`」。
 - **账号能力范围**：登录开放「扫码」「短信验证码」「账号密码」与「Cookie（`SESSDATA`）」；网页密码 / 短信接口可能要求极验人机验证或触发风控，插件会返回可读提示并引导改用扫码或 Cookie；收藏夹、歌单管理、红心、发布评论与撤回评论仍未实现，宿主会按插件声明的能力隐藏对应入口或给出明确提示。
+- **关注 | 粉丝 | 动态**：查看关注与粉丝列表需要登录 B 站账号，接口受对方隐私设置限制或风控时插件会抛明确错误，不返回空数组；B 站关注接口单页最多 50 条，粉丝接口对非本人可能只返回前 1000 名，插件按 `limit / offset` 换算跨页并记录与 `relation/stat` 的核对日志；用户动态来自公开动态流「每页约 12 条，单次最多抓取 3 页避免风控」，动态总数取 `/x/space/navnum` 的 `opus` 字段，拿不到时 `user.detail` 省略 `eventCount` 而不是硬编码 0；B 站没有订阅歌手与订阅专辑模型，`user.subscribedArtists / user.subscribedAlbums` 明确返回不支持错误。
 - **发现页每日推荐暂下线**：当前不声明 `recommend.daily` 与 `fm`，避免发现页展示每日推荐与私人 FM；`recommend.daily` 音乐区过滤方法保留待后续做好过滤并改名「音乐区最新」后再声明能力，`recommend.fm` 保持明确不支持；`charts.list` / `playlist.get` 的音乐榜接口保持不变。
 - **UP 主作品列表**：Space WBI 接口存在额外风控，当前通过搜索 UP 主名称并按 `mid` 过滤兜底，结果可能少于 UP 主主页实际投稿。
 - **音质**：匿名与登录状态下可取的音轨取决于视频本身与 B 站返回的 DASH 音轨；需要登录才可看的视频或字幕不会绕开限制。
