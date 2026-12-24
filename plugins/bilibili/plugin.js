@@ -1,7 +1,7 @@
 /**
  * @id bilibili
  * @name 哔哩哔哩
- * @version 2026.12.24.5
+ * @version 2026.12.25
  * @description 哔哩哔哩在线源
  * @author ciaotanjiajun
  * @capabilities search,track,stream,mv,lyric,recommend,recommend.public,artist,chart,user,user.follows,user.followers,user.events,wiki,auth,auth.qr,auth.sms,auth.password,auth.cookie
@@ -11,7 +11,7 @@
 // 插件版本号单一来源：头部的 @version 与 handshake 返回值都从 PLUGIN_VERSION 取。
 // 口径与主程序一致：YYYY.MM.DD（只有日期，发普通 GitHub Release）；
 // YYYY.MM.DD.N（日期后加 .N，发 Pre-release；日期不递增，N 当天递增且不复用）。
-const PLUGIN_VERSION = '2026.12.24.5';
+const PLUGIN_VERSION = '2026.12.25';
 
 const API_HOST = 'https://api.bilibili.com';
 const PASSPORT_HOST = 'https://passport.bilibili.com';
