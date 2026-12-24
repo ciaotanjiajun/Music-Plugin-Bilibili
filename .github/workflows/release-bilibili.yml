@@ -1,7 +1,7 @@
 name: Publish Bilibili plugin
 
-# Tag 由插件 @version 生成 bilibili-v<version>；正式版只用实际发布当天 YYYY.MM.DD 且一天最多一版，
-# 测试版固定 YYYY.MM.DD.N，日期不递增，N 当天递增且不复用。
+# Tag 由插件 @version 生成 bilibili-v<version>；不带 .N 的版本号使用实际发布当天 YYYY.MM.DD 且一天最多一版，
+# 带 .N 的版本号使用 YYYY.MM.DD.N，日期不递增，N 当天递增且不复用。
 on:
   push:
     branches: [main]
@@ -28,11 +28,11 @@ jobs:
         run: |
           v=$(sed -n 's/^ \* @version //p' plugins/bilibili/plugin.js | head -n 1 | tr -d '\r')
           if [ -z "$v" ]; then echo 'missing @version' >&2; exit 1; fi
-          # 与主程序一致的双通道口径：
-          #   正式版 YYYY.MM.DD   → 普通 GitHub Release（Latest，附 bilibili.js）
-          #   测试版 YYYY.MM.DD.N → Pre-release（prerelease=true，附 bilibili.js，不影响 Latest；N = 当天第 N 版）
+          # 与主程序一致，仅按 GitHub Release 的 Pre-release 标记区分发布类型：
+          #   不带 .N（YYYY.MM.DD）    → 普通 GitHub Release（Latest，附 bilibili.js）
+          #   带 .N（YYYY.MM.DD.N）    → Pre-release（prerelease=true，附 bilibili.js，不影响 Latest；N = 当天第 N 版）
           if ! [[ "$v" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[1-9][0-9]*)?$ ]]; then
-            echo "invalid @version '$v': expected YYYY.MM.DD (stable) or YYYY.MM.DD.N (test)" >&2
+            echo "invalid @version '$v': expected YYYY.MM.DD or YYYY.MM.DD.N" >&2
             exit 1
           fi
           if [[ "$v" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]+$ ]]; then
@@ -40,7 +40,7 @@ jobs:
           else
             pre=false
           fi
-          # 提交信息带 [stable] 标记时，允许把同版本号的测试版（YYYY.MM.DD.N）转正式版发布。
+          # 提交信息带 [stable] 标记时，允许把同版本号的带 .N 版本（YYYY.MM.DD.N）发布为普通 Release。
           if printf '%s' "${COMMIT_MSG:-}" | grep -qF '[stable]'; then
             pre=false
           fi
@@ -48,7 +48,7 @@ jobs:
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "Plugin version: $v (prerelease=$pre)"
 
-      - name: Publish GitHub Release (stable Latest / test Pre-release)
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
@@ -60,7 +60,7 @@ jobs:
           cp plugins/bilibili/plugin.js bilibili.js
           sha=$(sha256sum bilibili.js | awk '{print $1}')
           notes="自动发布自 main@${GITHUB_SHA}。SHA256: \`$sha\`"
-          # 可选：每个版本可在 .github/release-notes/<version>.md 补充正式版说明，自动附在发布记录后。
+          # 可选：每个版本可在 .github/release-notes/<version>.md 补充版本说明，自动附在发布记录后。
           notes_file=".github/release-notes/${v}.md"
           if [ -f "$notes_file" ]; then
             notes="${notes}"$'\n\n'"$(cat "$notes_file")"
@@ -72,7 +72,7 @@ jobs:
                 --title "哔哩哔哩插件 $v" \
                 --notes "$notes" >/dev/null
             else
-              # 正式版：同版本再发 / 测试版 [stable] 转正式版时，确保非 Pre-release 且重新标为 Latest。
+              # 普通 Release：同版本再发 / 带 .N 版本 [stable] 转普通 Release 时，确保非 Pre-release 且重新标为 Latest。
               gh release edit "$tag" --prerelease=false --latest \
                 --title "哔哩哔哩插件 $v" \
                 --notes "$notes" >/dev/null

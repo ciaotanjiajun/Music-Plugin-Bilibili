@@ -51,7 +51,7 @@
 说明：
 
 - 当前源码：[`plugins/bilibili/plugin.js`](plugins/bilibili/plugin.js)，`@capabilities`：`search, track, stream, mv, lyric, recommend, recommend.public, artist, chart, user, user.follows, user.followers, user.events, wiki, auth, auth.qr, auth.sms, auth.password, auth.cookie`；不声明 `recommend.daily` 与 `fm`，发现页暂不展示每日推荐与私人 FM；账号页关注 | 粉丝列表与用户动态使用真实接口，动态总数来自 B 站投稿统计。
-- 插件分正式版 | 测试版双通道，随宿主「设置 → 更新渠道」切换；稳定版只接收正式版本，测试版可额外接收测试版更新。
+- 插件版本仅由 tag 与 GitHub Pre-release 标记区分：未标记 Pre-release 的 Release 可通过 GitHub Latest 地址安装与更新；标记 Pre-release 的 Release 需按对应 tag 手动下载导入。
 - 音轨实际可用清晰度取决于视频本身与 B 站返回的 DASH 音轨；需要登录才可看的视频或字幕不会绕开限制。
 
 ## 安装
@@ -71,9 +71,9 @@
 
 ## 发布与 CI
 
-推送 `main` 后由 GitHub Actions 自动发布，产物为 `bilibili.js`「内容与 `plugins/bilibili/plugin.js` 完全一致」。正式版发布为普通 Release，测试版发布为 Pre-release；宿主的「检查更新」与「一键更新」只接收正式版本。测试版仅供手动下载与测试，不进入正式版在线更新通道。
+推送 `main` 后由 GitHub Actions 自动发布，产物为 `bilibili.js`「内容与 `plugins/bilibili/plugin.js` 完全一致」。发布类型仅按版本号与 GitHub Pre-release 标记区分：不带 `.N` 的版本发布为普通 Release，带 `.N` 的版本发布为 Pre-release。宿主「检查更新」与「一键更新」读取 GitHub Latest Release，因此只接收未标记 Pre-release 的 Release；标记 Pre-release 的 Release 仅用于手动下载与导入。
 
-版本规则：正式版只使用实际发布当天日期 `YYYY.MM.DD`，一天最多一版；测试版固定使用当天日期加 `.N`「`YYYY.MM.DD.N`」，日期不随测试序号递增，`N` 当天递增且不复用。`2026.12.24` 当天正式版为 `2026.12.24`，测试版依次为 `2026.12.24.1`、`2026.12.24.2`、`2026.12.24.3`、`2026.12.24.4`；下一次正式版最早为 `2026.12.25`。
+版本规则：不带 `.N` 的版本号使用实际发布当天日期 `YYYY.MM.DD`，一天最多一版；带 `.N` 的版本号使用当天日期加 `.N`「`YYYY.MM.DD.N`」，日期不随序号递增，`N` 当天递增且不复用。`2026.12.24` 已发布 `2026.12.24` 与 `2026.12.24.1` 至 `2026.12.24.4`；下一个不带 `.N` 的版本最早为 `2026.12.25`。
 
 > 自 `2026.12.20.8` 起不再发布音乐榜封面资产：仓库内 `assets/rank_cover.jpg` 已移除，`charts.list` 与伪歌单详情的 `coverUrl` 返回空字符串，由软件侧统一回退显示软件应用图标。历史遗留的 `bilibili-cover` Pre-release 不再更新。
 
