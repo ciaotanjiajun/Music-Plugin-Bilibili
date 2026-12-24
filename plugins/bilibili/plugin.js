@@ -1,17 +1,17 @@
 /**
  * @id bilibili
  * @name 哔哩哔哩
- * @version 2026.12.24
+ * @version 2026.12.24.2
  * @description 哔哩哔哩在线源
  * @author ciaotanjiajun
- * @capabilities search,track,stream,mv,lyric,recommend,recommend.public,artist,chart,user,wiki,auth,auth.qr,auth.cookie
+ * @capabilities search,track,stream,mv,lyric,recommend,recommend.public,artist,chart,user,wiki,auth,auth.qr,auth.sms,auth.password,auth.cookie
  * @updateUrl https://github.com/ciaotanjiajun/Music-Plugin-Bilibili/releases/latest/download/bilibili.js
  */
 
 // 插件版本号单一来源：头部的 @version 与 handshake 返回值都从 PLUGIN_VERSION 取。
 // 口径与主程序一致：正式版 YYYY.MM.DD（只有日期，发普通 GitHub Release）；
-// 测试/debug 版 YYYY.MM.DD.N（日期后加 .N，发 Pre-release）。
-const PLUGIN_VERSION = '2026.12.24';
+// 测试/debug 版 YYYY.MM.DD.N（日期后加 .N，发 Pre-release；日期不递增，N 当天递增且不复用）。
+const PLUGIN_VERSION = '2026.12.24.2';
 
 const API_HOST = 'https://api.bilibili.com';
 const PASSPORT_HOST = 'https://passport.bilibili.com';
@@ -20,10 +20,15 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
 const REFERER = 'https://www.bilibili.com/';
 const COOKIE_KEY = 'cookies';
 const WBI_KEY = 'wbi';
+const SMS_CAPTCHA_KEY = 'smsCaptcha';
 // 每日推荐上次成功的曲目缓存：只作两个实时来源都失败时的兜底，保证发现页不报错、不返回空列表。
 const DAILY_CACHE_KEY = 'dailyCache';
 const DEVICE_COOKIE_KEYS = new Set([
   'buvid3', 'buvid4', 'b_nut', 'buvid_fp', 'b_lsid', '_uuid',
+]);
+// 登录态 Cookie 名称：扫码 / 短信 / 密码登录响应有时只把登录 Cookie 放在 data.url query 里，需要从这里兜底提取。
+const LOGIN_COOKIE_KEYS = new Set([
+  'SESSDATA', 'bili_jct', 'DedeUserID', 'DedeUserID__ckMd5', 'sid', 'refresh_token',
 ]);
 const COOKIE_ATTRS = new Set([
   'max-age', 'expires', 'path', 'domain', 'secure', 'httponly',
@@ -82,6 +87,26 @@ function base64FromBytes(bytes) {
     out += i + 1 < bytes.length
       ? B64_ALPHABET[((b1 & 0x0f) << 2) | (b2 >> 6)] : '=';
     out += i + 2 < bytes.length ? B64_ALPHABET[b2 & 0x3f] : '=';
+  }
+  return out;
+}
+
+function bytesFromBase64(text) {
+  const clean = toStr(text).replace(/[^A-Za-z0-9+/=]/g, '');
+  const out = [];
+  let buf = 0;
+  let bits = 0;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (ch === '=') break;
+    const v = B64_ALPHABET.indexOf(ch);
+    if (v < 0) continue;
+    buf = (buf << 6) | v;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push((buf >> bits) & 0xff);
+    }
   }
   return out;
 }
@@ -280,10 +305,40 @@ function captureCookies(setCookie) {
   if (changed) saveState();
   return changed;
 }
+// 扫码 / 短信 / 密码登录成功后的 data.url 可能带登录 query：只提取登录相关 Cookie，避免写入无关参数。
+function captureCookiesFromQuery(rawUrl) {
+  const u = toStr(rawUrl);
+  const q = u.indexOf('?');
+  if (q < 0) return false;
+  let end = u.indexOf('#', q);
+  if (end < 0) end = u.length;
+  let changed = false;
+  for (const part of u.slice(q + 1, end).split('&')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    let name = '';
+    let value = '';
+    try {
+      name = decodeURIComponent(part.slice(0, eq).replace(/\+/g, ' '));
+    } catch (_) {
+      continue;
+    }
+    // Cookie 值保留原样：SESSDATA 等字段本身含 %2C 等编码字符，不能二次解码成逗号。
+    value = part.slice(eq + 1).trim();
+    if (!LOGIN_COOKIE_KEYS.has(name) || !value) continue;
+    if (cookies[name] !== value) {
+      cookies[name] = value;
+      changed = true;
+    }
+  }
+  if (changed) saveState();
+  return changed;
+}
 function clearLoginCookies() {
   for (const k of Object.keys(cookies)) {
     if (!DEVICE_COOKIE_KEYS.has(k)) delete cookies[k];
   }
+  delete state[SMS_CAPTCHA_KEY];
   saveState();
 }
 function rawRequest(url, opts) {
@@ -392,7 +447,7 @@ function isRiskError(e) {
   return code === -412 || code === -352;
 }
 
-async function ensureRequest(url, opts) {
+async function ensureRequestMeta(url, opts) {
   let resp = await rawRequest(url, opts);
   let j = parseJsonResponse(resp);
   if (isRiskResponse(resp, j)) {
@@ -408,18 +463,30 @@ async function ensureRequest(url, opts) {
   if (isRiskResponse(resp, j)) {
     const err = new Error('哔哩哔哩风控校验失败，请稍后重试');
     err.code = toInt(j.code, toInt(resp && resp.status, -352));
+    err.httpStatus = toInt(resp && resp.status, 0);
     throw err;
   }
   if (toInt(j.code) === -799 || toInt(j.code) === -509) {
-    throw new Error('哔哩哔哩请求过于频繁，请稍后再试');
+    const err = new Error('哔哩哔哩请求过于频繁，请稍后再试');
+    err.code = toInt(j.code, -1);
+    err.httpStatus = toInt(resp && resp.status, 0);
+    throw err;
   }
-  return j;
+  return { status: toInt(resp && resp.status, 0), json: j };
+}
+
+async function ensureRequest(url, opts) {
+  return (await ensureRequestMeta(url, opts)).json;
+}
+
+async function getJsonMeta(path, params, opts) {
+  await ensureBuvid();
+  const q = buildQuery(params || {});
+  return await ensureRequestMeta(API_HOST + path + (q ? '?' + q : ''), opts);
 }
 
 async function getJson(path, params, opts) {
-  await ensureBuvid();
-  const q = buildQuery(params || {});
-  return await ensureRequest(API_HOST + path + (q ? '?' + q : ''), opts);
+  return (await getJsonMeta(path, params, opts)).json;
 }
 
 async function loadWbiKey() {
@@ -464,22 +531,27 @@ function signWbi(params, key) {
   return query + '&w_rid=' + md5hex(query + key);
 }
 
-async function getWbiJson(path, params, opts) {
+async function getWbiJsonMeta(path, params, opts) {
   await ensureBuvid();
-  let key = await loadWbiKey();
-  try {
+  const run = async () => {
+    const key = await loadWbiKey();
     const q = signWbi(params, key);
-    return await ensureRequest(API_HOST + path + '?' + q, opts);
+    return await ensureRequestMeta(API_HOST + path + '?' + q, opts);
+  };
+  try {
+    return await run();
   } catch (e) {
     if (!isRiskError(e)) throw e;
     hostLog('WBI 请求仍被风控，强制刷新 WBI 密钥后再试一次');
     wbiCache = null;
     delete state[WBI_KEY];
     saveState();
-    key = await loadWbiKey();
-    const q = signWbi(params, key);
-    return await ensureRequest(API_HOST + path + '?' + q, opts);
+    return await run();
   }
+}
+
+async function getWbiJson(path, params, opts) {
+  return (await getWbiJsonMeta(path, params, opts)).json;
 }
 
 // ---------------------------------------------------------------------------
@@ -1045,37 +1117,47 @@ async function downloadSubtitleLrc(url, sub, d, label) {
 }
 
 // 取字幕歌词：返回 { lrc, message }。message 非空表示「没有拿到字幕」的明确原因（写日志 + 随返回值带给宿主）。
-// B 站只在登录后才下发 CC / AI 字幕列表：两条接口都经 rawRequest / getJson / getWbiJson 自动附带 Cookie（含 SESSDATA）。
+// B 站歌词来自视频 CC 或 AI 字幕，未登录时接口不下发字幕列表：
 // ① 无签名 /x/player/v2 → ② 没拿到可用字幕（接口失败 / 返回 -352 / 列表为空）再试 WBI 签名 /x/player/wbi/v2；
+// 每次请求记录接口、HTTP status、code 与字幕条数（不打印 Cookie），便于区分未登录、无字幕或接口失败。
 // 拿到字幕列表后按语言优先级 pickSubtitle（人工 CC 简体 → 繁体 → AI 字幕 ai-zh → ai-en → …）下载转 LRC。
 async function fetchSubtitleInfo(d) {
   const params = { aid: toInt(d.aid), cid: toInt(d.cid) };
   const headers = { Referer: videoReferer(d) };
+  const loggedIn = hasLoginCookie();
   const attempts = [
-    { label: 'player/v2', run: () => getJson('/x/player/v2', params, { headers: headers }) },
-    { label: 'player/wbi/v2', run: () => getWbiJson('/x/player/wbi/v2', params, { headers: headers }) },
+    { label: '/x/player/v2', run: () => getJsonMeta('/x/player/v2', params, { headers: headers }) },
+    { label: '/x/player/wbi/v2', run: () => getWbiJsonMeta('/x/player/wbi/v2', params, { headers: headers }) },
   ];
-  let first = null;        // 首个请求成功（code=0）的接口返回摘要：{ needLogin, subsCount }
+  let first = null;        // 首个请求成功（code=0）的接口返回摘要
   let firstErr = '';       // 第一条失败原因（两条接口都失败时兜底文案）
   let lastEmpty = '';      // 拿到字幕列表但内容为空 / 下载失败时的文案
+  hostLog('歌词字幕开始：aid=' + params.aid + ' cid=' + params.cid + ' 登录=' + (loggedIn ? '是' : '否'));
   for (const at of attempts) {
+    let status = 0;
     let r;
     try {
-      r = await at.run();
+      const got = await at.run();
+      status = toInt(got && got.status, 0);
+      r = asMap(got && got.json);
     } catch (e) {
-      hostLog('字幕 ' + at.label + ' 失败：' + msgOf(e));
+      const hs = toInt(e && e.httpStatus, 0);
+      hostLog('歌词字幕 ' + at.label + '：status=' + hs + ' 请求失败：' + msgOf(e));
       if (!firstErr) firstErr = '字幕获取失败：' + msgOf(e);
       continue;
     }
-    if (toInt(r.code) !== 0) {
-      hostLog('字幕 ' + at.label + ' 返回 code=' + toInt(r.code, -1) + ' ' + apiMessage(r));
-      if (!firstErr) firstErr = '字幕获取失败：' + apiMessage(r);
-      continue;
-    }
+    const code = toInt(r.code, -1);
     const data = asMap(r.data);
     const subRoot = asMap(data.subtitle);
     const subs = asList(subRoot.subtitles);
     const needLogin = data.need_login_subtitle === true || subRoot.need_login_subtitle === true;
+    hostLog('歌词字幕 ' + at.label + '：status=' + status + ' code=' + code
+      + ' 字幕=' + subs.length + ' 条 need_login=' + (needLogin ? 'true' : 'false')
+      + ' 登录=' + (loggedIn ? '是' : '否'));
+    if (code !== 0) {
+      if (!firstErr) firstErr = '字幕获取失败：' + apiMessage(r);
+      continue;
+    }
     if (!first) first = { needLogin: needLogin, subsCount: subs.length };
     else if (needLogin && !first.needLogin) first.needLogin = true;
     const sub = pickSubtitle(subs);
@@ -1087,21 +1169,11 @@ async function fetchSubtitleInfo(d) {
     lastEmpty = got.message;
   }
   if (first) {
-    const loggedIn = hasLoginCookie();
-    if (first.needLogin) {
-      return {
-        lrc: '',
-        message: loggedIn
-          ? '字幕需要登录后查看 | 登录状态可能已失效，请重新登录哔哩哔哩账号'
-          : '字幕需要登录后查看 | 请先登录哔哩哔哩账号，登录后可获取 CC / AI 字幕',
-      };
-    }
     if (lastEmpty) return { lrc: '', message: lastEmpty };
-    if (!loggedIn && first.subsCount === 0) {
-      return { lrc: '', message: '该视频没有字幕 | 未登录时 B 站不下发字幕列表，登录后可获取 CC / AI 字幕' };
-    }
-    return { lrc: '', message: '该视频没有字幕' };
+    if (!loggedIn) return { lrc: '', message: '登录后可获取视频字幕歌词' };
+    return { lrc: '', message: '该视频没有字幕，暂无歌词' };
   }
+  if (!loggedIn) return { lrc: '', message: '登录后可获取视频字幕歌词' };
   return { lrc: '', message: firstErr || '字幕获取失败' };
 }
 
@@ -1434,8 +1506,294 @@ async function fetchComments(aid, limit, offset) {
 }
 
 // ---------------------------------------------------------------------------
-// 账号：Web 扫码登录 / Cookie 登录 / 账号资料 / 退出
+// 账号：Web 扫码 / 短信 / 密码 / Cookie 登录 / Cookie 帮助与导出 / 账号资料 / 退出
 // ---------------------------------------------------------------------------
+
+function cookieLoginHelp() {
+  return {
+    mode: 'single',
+    fields: ['SESSDATA'],
+    summary: 'Cookie 登录只需要 SESSDATA | 也可以粘贴整串 Cookie',
+    steps: ['登录哔哩哔哩后打开「开发者工具 / DevTools」→「网络 / Network」→ 刷新并选中任意请求 →「标头 / Headers」→「请求标头 / Request Headers」→ 复制「Cookie / Copy Cookie」整串；也可以只填 SESSDATA 的值'],
+    placeholder: '例如 SESSDATA=xxxxxx | 也可以粘贴整串 Cookie',
+  };
+}
+
+function exportLoginCookie() {
+  if (!hasLoginCookie()) throw new Error('当前未登录，无法导出 Cookie');
+  return { cookie: cookieHeader() };
+}
+
+function readDerNode(bytes, offset) {
+  if (offset >= bytes.length) throw new Error('登录公钥格式错误');
+  const tag = bytes[offset];
+  let p = offset + 1;
+  if (p >= bytes.length) throw new Error('登录公钥格式错误');
+  let len = bytes[p++];
+  if (len & 0x80) {
+    const n = len & 0x7f;
+    if (n <= 0 || n > 4 || p + n > bytes.length) throw new Error('登录公钥格式错误');
+    len = 0;
+    for (let i = 0; i < n; i++) len = (len << 8) | bytes[p++];
+  }
+  if (p + len > bytes.length) throw new Error('登录公钥格式错误');
+  return { tag: tag, start: p, len: len, end: p + len };
+}
+
+function derBigInt(bytes, node) {
+  let hex = '';
+  for (let i = 0; i < node.len; i++) {
+    hex += bytes[node.start + i].toString(16).padStart(2, '0');
+  }
+  return BigInt('0x' + (hex || '0'));
+}
+
+function parseRsaPublicKey(pem) {
+  const text = toStr(pem);
+  const m = text.match(/-----BEGIN PUBLIC KEY-----([\s\S]*?)-----END PUBLIC KEY-----/);
+  if (!m) throw new Error('登录公钥格式错误');
+  const der = bytesFromBase64(m[1]);
+  const outer = readDerNode(der, 0);
+  if (outer.tag !== 0x30) throw new Error('登录公钥格式错误');
+  const alg = readDerNode(der, outer.start);
+  if (alg.tag !== 0x30) throw new Error('登录公钥格式错误');
+  const bit = readDerNode(der, alg.end);
+  if (bit.tag !== 0x03 || bit.len < 3) throw new Error('登录公钥格式错误');
+  const innerBytes = der.slice(bit.start + 1, bit.end);
+  const inner = readDerNode(innerBytes, 0);
+  if (inner.tag !== 0x30) throw new Error('登录公钥格式错误');
+  const nNode = readDerNode(innerBytes, inner.start);
+  const eNode = readDerNode(innerBytes, nNode.end);
+  const n = derBigInt(innerBytes, nNode);
+  const e = derBigInt(innerBytes, eNode);
+  if (n <= 0n || e <= 0n) throw new Error('登录公钥格式错误');
+  const size = Math.ceil(n.toString(2).length / 8);
+  if (size < 64 || size > 512) throw new Error('登录公钥长度异常');
+  return { n: n, e: e, size: size };
+}
+
+function bigIntBytes(num, len) {
+  const out = new Array(len).fill(0);
+  let x = num;
+  for (let i = len - 1; i >= 0; i--) {
+    out[i] = Number(x & 0xffn);
+    x >>= 8n;
+  }
+  return out;
+}
+
+// B 站密码登录：password = base64(RSA_PKCS1_PUBLIC_ENC(hash + 明文密码))；纯 JS 实现，QuickJS 与 Node 均可运行。
+function rsaEncryptPkcs1(plain, pem) {
+  const pub = parseRsaPublicKey(pem);
+  const data = utf8Bytes(toStr(plain));
+  if (data.length > pub.size - 11) throw new Error('登录密码过长');
+  const block = [0x00, 0x02];
+  const padLen = pub.size - data.length - 3;
+  for (let i = 0; i < padLen; i++) block.push(1 + Math.floor(Math.random() * 255));
+  block.push(0x00);
+  for (const b of data) block.push(b);
+  let m = 0n;
+  for (const b of block) m = (m << 8n) | BigInt(b);
+  let res = 1n;
+  let base = m % pub.n;
+  let exp = pub.e;
+  while (exp > 0n) {
+    if (exp & 1n) res = (res * base) % pub.n;
+    base = (base * base) % pub.n;
+    exp >>= 1n;
+  }
+  return base64FromBytes(bigIntBytes(res, pub.size));
+}
+
+function normalizePhone(v) {
+  const phone = toStr(v).replace(/[\s-]/g, '');
+  if (!/^1\d{10}$/.test(phone)) throw new Error('请输入正确的手机号');
+  return phone;
+}
+
+function isAuthRisk(j, resp) {
+  const code = toInt(j && j.code, -1);
+  const status = toInt(resp && resp.status, 0);
+  const msg = apiMessage(j || {});
+  return code === -352 || code === -412 || code === -509 || code === -799
+    || status === 412 || /风控|风险|请求过于频繁|异常环境/.test(msg);
+}
+
+function isGeetestCode(code) {
+  return code === -105 || code === 2400 || code === 2406 || code === 86000;
+}
+
+function smsSendError(j, resp) {
+  const code = toInt(j && j.code, -1);
+  const msg = apiMessage(j || {});
+  if (isGeetestCode(code)) return new Error('短信验证码发送需要极验人机验证，请改用扫码或 Cookie 登录');
+  if (isAuthRisk(j, resp)) return new Error('哔哩哔哩触发风控校验，请稍后重试或改用扫码或 Cookie 登录');
+  if (code === 1002) return new Error('手机号格式错误，请检查后重试');
+  if (code === 86203) return new Error('短信发送次数已达上限，请稍后再试');
+  if (code === 1025) return new Error('该手机号暂时无法登录哔哩哔哩');
+  if (code === 1006) return new Error('短信验证码错误，请重新输入');
+  if (code === 1007 || code === 86205) return new Error('短信验证码已过期，请重新获取');
+  return new Error('发送短信验证码失败：' + (msg || ('错误码 ' + code)));
+}
+
+function smsLoginError(j, resp) {
+  const code = toInt(j && j.code, -1);
+  const msg = apiMessage(j || {});
+  if (isGeetestCode(code)) return new Error('登录需要极验人机验证，请改用扫码或 Cookie 登录');
+  if (isAuthRisk(j, resp)) return new Error('哔哩哔哩触发风控校验，请稍后重试或改用扫码或 Cookie 登录');
+  if (code === 1006) return new Error('短信验证码错误，请重新输入');
+  if (code === 1007 || code === 86205) return new Error('短信验证码已过期，请重新获取');
+  return new Error('短信验证码登录失败：' + (msg || ('错误码 ' + code)));
+}
+
+function passwordLoginError(j, resp) {
+  const code = toInt(j && j.code, -1);
+  const msg = apiMessage(j || {});
+  if (isGeetestCode(code)) return new Error('登录需要极验人机验证，请改用扫码或 Cookie 登录');
+  if (isAuthRisk(j, resp)) return new Error('哔哩哔哩触发风控校验，请稍后重试或改用扫码或 Cookie 登录');
+  if (code === -629) return new Error('账号或密码错误，请检查后重试');
+  if (code === -653) return new Error('请输入手机号或账号和密码');
+  if (code === -662) return new Error('提交已超时，请重新尝试');
+  if (code === -2100) return new Error('账号登录需要额外验证，请改用扫码或 Cookie 登录');
+  return new Error('账号密码登录失败：' + (msg || ('错误码 ' + code)));
+}
+
+function captureLoginCookies(resp, data) {
+  const changedHeader = captureCookies(asMap(resp && resp.headers)['set-cookie']);
+  const changedQuery = captureCookiesFromQuery(asMap(data).url);
+  return changedHeader || changedQuery;
+}
+
+async function finishLogin(resp, j, label) {
+  const data = asMap(j && j.data);
+  captureLoginCookies(resp, data);
+  if (!hasLoginCookie()) {
+    throw new Error('登录成功但未取到 SESSDATA | 请改用扫码或 Cookie 登录');
+  }
+  saveState();
+  hostLog(label + '成功：登录 Cookie 已保存，共 ' + Object.keys(cookies).length + ' 项');
+  let acc = null;
+  try {
+    acc = await fetchAccount();
+  } catch (e) {
+    hostLog(label + '后读取账号失败：' + msgOf(e));
+  }
+  return acc && acc.loggedIn ? acc : null;
+}
+
+async function sendSmsCaptcha(rawPhone) {
+  const tel = normalizePhone(rawPhone);
+  await ensureBuvid();
+  const resp = await rawRequest(PASSPORT_HOST + '/x/passport-login/web/sms/send', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'Origin': 'https://passport.bilibili.com',
+      'Referer': REFERER,
+    },
+    body: buildQuery({ cid: 1, tel: tel, source: 'main_web' }),
+  });
+  const j = parseJsonResponse(resp);
+  const status = toInt(resp && resp.status, 0);
+  const code = toInt(j.code, -1);
+  hostLog('短信验证码发送：HTTP ' + status + ' code=' + code);
+  if (code === 0 || code === 1003) {
+    const saved = asMap(state[SMS_CAPTCHA_KEY]);
+    const key = toStr(asMap(j.data).captcha_key, code === 1003 ? toStr(saved.key) : '');
+    if (key) {
+      state[SMS_CAPTCHA_KEY] = { key: key, phone: tel, ts: Date.now() };
+      saveState();
+    }
+    return { ok: true, message: code === 1003 ? '验证码已发送，请稍后输入' : '验证码已发送' };
+  }
+  throw smsSendError(j, resp);
+}
+
+async function loginWithSms(rawPhone, rawCode, rawKey) {
+  const tel = normalizePhone(rawPhone);
+  const code = toStr(rawCode).replace(/\s+/g, '');
+  if (!code) throw new Error('请输入短信验证码');
+  const saved = asMap(state[SMS_CAPTCHA_KEY]);
+  let captchaKey = toStr(rawKey);
+  if (!captchaKey && toStr(saved.phone) === tel) captchaKey = toStr(saved.key);
+  await ensureBuvid();
+  const resp = await rawRequest(PASSPORT_HOST + '/x/passport-login/web/login/sms', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'Origin': 'https://passport.bilibili.com',
+      'Referer': REFERER,
+    },
+    body: buildQuery({
+      cid: 1,
+      tel: tel,
+      code: code,
+      source: 'main_web',
+      captcha_key: captchaKey,
+      keep: true,
+    }),
+  });
+  const j = parseJsonResponse(resp);
+  const status = toInt(resp && resp.status, 0);
+  const apiCode = toInt(j.code, -1);
+  hostLog('短信验证码登录：HTTP ' + status + ' code=' + apiCode);
+  if (apiCode !== 0) throw smsLoginError(j, resp);
+  const smsData = asMap(j.data);
+  if (toInt(smsData.status, 0) !== 0) {
+    throw new Error('账号登录需要额外验证，请改用扫码或 Cookie 登录');
+  }
+  const acc = await finishLogin(resp, j, '短信验证码登录');
+  delete state[SMS_CAPTCHA_KEY];
+  saveState();
+  return acc;
+}
+
+async function loginWithPassword(rawAccount, rawPassword) {
+  const username = toStr(rawAccount);
+  const password = toStr(rawPassword);
+  if (!username) throw new Error('请输入手机号或账号');
+  if (!password) throw new Error('请输入密码');
+  await ensureBuvid();
+  const keyResp = await rawRequest(PASSPORT_HOST + '/x/passport-login/web/key', {
+    headers: { 'Referer': REFERER },
+  });
+  const keyJson = parseJsonResponse(keyResp);
+  const keyData = asMap(keyJson.data);
+  hostLog('账号密码登录获取公钥：HTTP ' + toInt(keyResp && keyResp.status, 0)
+    + ' code=' + toInt(keyJson.code, -1));
+  if (toInt(keyJson.code, -1) !== 0 || !toStr(keyData.hash) || !toStr(keyData.key)) {
+    throw new Error('获取登录公钥失败：' + apiMessage(keyJson));
+  }
+  const encrypted = rsaEncryptPkcs1(toStr(keyData.hash) + password, toStr(keyData.key));
+  const resp = await rawRequest(PASSPORT_HOST + '/x/passport-login/web/login', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'Origin': 'https://passport.bilibili.com',
+      'Referer': REFERER,
+    },
+    body: buildQuery({
+      username: username,
+      password: encrypted,
+      keep: true,
+      source: 'main_web',
+    }),
+  });
+  const j = parseJsonResponse(resp);
+  const status = toInt(resp && resp.status, 0);
+  const apiCode = toInt(j.code, -1);
+  hostLog('账号密码登录：HTTP ' + status + ' code=' + apiCode);
+  if (apiCode !== 0) throw passwordLoginError(j, resp);
+  const data = asMap(j.data);
+  if (toInt(data.status, 0) !== 0) {
+    throw new Error('账号登录需要额外验证，请改用扫码或 Cookie 登录');
+  }
+  const extra = toStr(data.message);
+  if (extra && /风险|验证|手机号|邮箱/.test(extra)) {
+    throw new Error('账号登录需要额外验证，请改用扫码或 Cookie 登录');
+  }
+  return await finishLogin(resp, j, '账号密码登录');
+}
 
 async function fetchAccount() {
   if (!hasLoginCookie()) return { loggedIn: false };
@@ -1472,6 +1830,7 @@ async function loginWithCookie(raw) {
   try {
     const acc = await fetchAccount();
     if (!acc.loggedIn) throw new Error('SESSDATA 无效或已过期，请重新填写');
+    hostLog('Cookie 登录成功：登录 Cookie 已保存，共 ' + Object.keys(cookies).length + ' 项');
     return acc;
   } catch (e) {
     cookies = prev;
@@ -1498,6 +1857,7 @@ async function logoutAccount() {
     }
   }
   clearLoginCookies();
+  hostLog('退出登录完成：已清空插件内登录 Cookie');
   return { ok: true };
 }
 
@@ -1531,9 +1891,12 @@ async function pollQrLogin(key) {
   if (code === 86101) return { status: 'waiting', message: '等待扫码' };
   if (code === 86090) return { status: 'scanned', message: '已扫码，请在手机上确认' };
   if (code === 0) {
+    captureCookiesFromQuery(d.url);
     if (!hasLoginCookie()) {
       return { status: 'failed', message: '登录成功但未取到 SESSDATA | 请改用 Cookie 登录' };
     }
+    saveState();
+    hostLog('扫码登录成功：登录 Cookie 已保存，共 ' + Object.keys(cookies).length + ' 项');
     let acc = null;
     try {
       acc = await fetchAccount();
@@ -1555,7 +1918,7 @@ async function pollQrLogin(key) {
 
 const CAPABILITIES = [
   'search', 'track', 'stream', 'mv', 'lyric', 'recommend', 'recommend.public',
-  'artist', 'chart', 'user', 'wiki', 'auth', 'auth.qr', 'auth.cookie',
+  'artist', 'chart', 'user', 'wiki', 'auth', 'auth.qr', 'auth.sms', 'auth.password', 'auth.cookie',
 ];
 
 function pageResult(items, total, offset, limit, hasMore) {
@@ -1645,9 +2008,12 @@ async function dispatch(method, p) {
       return out;
     }
     case 'lyric.get': {
-      const d = await ensureView(i('id'));
+      const id = i('id');
+      const d = await ensureView(id);
       const info = await fetchSubtitleInfo(d);
-      if (info.message) hostLog('lyric.get ' + i('id') + '：' + info.message);
+      const lines = info.lrc ? info.lrc.split('\n').length : 0;
+      hostLog('lyric.get ' + id + '：登录=' + (hasLoginCookie() ? '是' : '否')
+        + '，歌词行=' + lines + (info.message ? '，message=' + info.message : ''));
       return { lrc: info.lrc, translated: '', romaji: '', message: info.message || '' };
     }
     case 'track.wiki': {
@@ -1730,11 +2096,15 @@ async function dispatch(method, p) {
       return pageResult(r.items, r.total, i('offset'), 50, r.hasMore);
     }
 
-    // ---------------- 账号（扫码 / Cookie / 退出） ----------------
+    // ---------------- 账号（扫码 / 短信 / 密码 / Cookie / 退出） ----------------
     case 'auth.state':
       return { hasSession: hasLoginCookie(), loggedIn: hasLoginCookie() };
     case 'auth.account':
       return await fetchAccount();
+    case 'auth.cookie.help':
+      return cookieLoginHelp();
+    case 'auth.cookie.export':
+      return exportLoginCookie();
     case 'auth.qr.create':
       return await createQrLogin();
     case 'auth.qr.poll':
@@ -1743,10 +2113,17 @@ async function dispatch(method, p) {
       const account = await loginWithCookie(s('raw'));
       return { ok: true, account: account };
     }
-    case 'auth.login.phone':
-    case 'auth.login.sms':
-    case 'auth.sms.send':
-      throw new Error('哔哩哔哩暂不支持手机号或验证码登录 | 请使用扫码或 Cookie 登录');
+    case 'auth.sms.send': {
+      return await sendSmsCaptcha(s('phone') || s('tel'));
+    }
+    case 'auth.login.sms': {
+      const account = await loginWithSms(s('phone') || s('tel'), s('captcha') || s('code'), s('captcha_key') || s('captchaKey'));
+      return { ok: true, account: account };
+    }
+    case 'auth.login.phone': {
+      const account = await loginWithPassword(s('phone') || s('username') || s('account'), s('password'));
+      return { ok: true, account: account };
+    }
     case 'auth.logout':
       return await logoutAccount();
     case 'user.detail': {

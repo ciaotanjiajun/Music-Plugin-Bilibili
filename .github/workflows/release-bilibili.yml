@@ -1,5 +1,7 @@
 name: Publish Bilibili plugin
 
+# Tag 由插件 @version 生成 bilibili-v<version>；正式版只用实际发布当天 YYYY.MM.DD 且一天最多一版，
+# 测试版固定 YYYY.MM.DD.N，日期不递增，N 当天递增且不复用。
 on:
   push:
     branches: [main]
