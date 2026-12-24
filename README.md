@@ -27,8 +27,9 @@
 ## 特性概览
 
 - **免登录可用 + 可选登录**：无需账号即可搜索、取流播放、浏览榜单、评论与百科；登录开放「扫码 | 短信验证码 | 账号密码 | Cookie（`SESSDATA`）」四种方式，登录后可读到账号昵称 / 头像 / 会员态、最近在听与字幕歌词；收藏夹、歌单管理、红心、发评论等能力仍不宣称。
-- **在线搜索**：搜索不再限制 `tids=3`，允许全站检索视频后统一用 `isMusicRelated` 过滤：音乐分区「`tid / tid_v2 / tname`」直接通过，非音乐分区则检查视频标签是否包含音乐关键词「音乐 | 歌曲 | 翻唱 | 纯音乐 | 演奏 | 乐器 | 说唱 | RAP | 摇滚 | 民谣 | 古风 | VOCALOID | BGM | OST | MV | LIVE | REMIX | DJ 等」；搜索接口返回 `tag` 时优先使用，缺失时按 `bvid` 补查标签接口并按 `aid` 内存缓存，保持接口原始顺序；UP 主「作为歌手」独立检索，支持分页；搜索歌单 | 播客 | 用户结果为空，不伪造数据。
+- **在线搜索**：搜索不再限制 `tids=3`，允许全站检索视频后统一用 `isMusicRelated` 过滤：音乐分区「`tid / tid_v2 / tname`」直接通过，非音乐分区则检查视频标签是否包含音乐关键词「音乐 | 歌曲 | 翻唱 | 纯音乐 | 演奏 | 乐器 | 说唱 | RAP | 摇滚 | 民谣 | 古风 | VOCALOID | BGM | OST | MV | LIVE | REMIX | DJ 等」；搜索接口返回 `tag` 时优先使用，缺失时按 `bvid` 补查标签接口并按 `aid` 内存缓存，保持接口原始顺序，并连续取原始搜索页按过滤结果切片以正确支持 `offset` 翻页；UP 主「作为歌手」与用户结果均调用真实 `bili_user` 搜索并分别映射 `SourceArtist` 与 `SourceUserInfo`，支持分页；歌单搜索与播客搜索明确报不支持，不再返回空占位数组。
 - **最近在听**：`user.detail` 的 `recentSongs` 读取当前登录账号的 B 站观看历史「`/x/web-interface/history/cursor`，最多 2 页、最近 20 首」，按 `history.oid` 映射 `aid`，读取 `bvid / title / cover / duration / author_name / author_mid / view_at`，经 `isMusicRelated` 过滤掉非音乐视频，按 `aid` 去重并按最近观看顺序返回；标签通过 `/x/tag/archive/tags?bvid=` 获取并按 `aid` 缓存；未登录、接口失败或没有音乐历史时返回空列表并记录日志，不影响账号资料加载。
+- **账号信息与等级**：`user.level` 调用 `/x/web-interface/nav` 读取真实 `level_info` 并计算经验进度；未登录、登录失效或接口失败均抛明确错误，不再吞错返回假 `Lv.0`；B 站没有听歌量与升级所需听歌数接口，因此不返回伪造的 `listenSongs / nextPlayCount` 字段。`user.detail` 对当前登录本人通过 `/x/member/web/account` 读取完整生日，其他账号仅在 `card.birthday` 为完整 `YYYY-MM-DD` 时解析，否则省略 `birthdayMs`；B 站没有原生地区码与听歌量字段，同样不写假 0，由宿主按缺省值展示。
 - **关注 | 粉丝 | 动态**：`user.follows` 调用真实关注列表接口 `/x/relation/followings`，按 `uid / limit / offset` 换算 `pn / ps` 与 `order=desc`「单次最多 50 条，宿主请求 100 条时自动跨页」，映射 `SourceUserInfo` 的 `userId / nickname / avatarUrl / signature`；`user.followers` 调用 `/x/relation/followers`，同样映射并处理分页；两个方法与 `/x/relation/stat` 的 `following / follower` 核对并记录日志，未登录、隐私限制或接口失败都抛明确错误，不用空数组占位。`user.events` 调用 `/x/polymer/web-dynamic/v1/feed/space` 读取真实用户动态，映射 `SourceEvent` 的 `id / type / text / timeMs / imageUrls`，按数字 `offset` 分页并缓存游标；`user.detail` 的 `follows / followeds` 取自 `/x/relation/stat`，`eventCount` 取自 `/x/space/navnum` 的真实动态数「`opus`」，拿不到时省略该字段而不硬编码 0；`user.subscribedArtists / user.subscribedAlbums` 因 B 站没有订阅歌手或专辑数据，明确抛不支持错误。
 - **播放取流**：先走无签名 `bvid + cid` 请求 `/x/player/playurl`「不依赖 WBI 签名，避开 -352 风控」取 DASH 音轨，按音质优先级「`30280 / 30232 / 30216` 与码率」选流，并按域名优先级在 `baseUrl / backupUrl` 里挑候选地址「`bilivideo / hdslb` 优先、Akamai 镜像靠后」；没有 DASH 音轨时回退 `durl` 与 `platform=html5` 整段 mp4，无签名接口失败再回退 WBI playurl；详情统一走无签名 `view`，失败才回退 WBI。自动附带 `User-Agent` 与 `Referer` 请求头。取流失败时把可读文案抛给宿主展示——「该视频不可见（可能已失效、审核中或仅 UP 主可见）」「该视频为充电专属视频，需给 UP 主充电后才能观看」「该视频为付费内容，暂不支持播放」「该视频受地区限制，无法播放」「该视频没有可用的音频流 | 可能受版权限制、需要大会员或充电专属」，单曲失败不再静默返回空。
 - **风控处理**：首次调用 `finger/spi` 获取并持久化 `buvid3 / buvid4 / b_nut`，并用生成的指纹载荷调用一次 `ExClimbWuzhi` 激活 `buvid`；遇到 HTTP 412 或 code `-412 / -352` 自动刷新 `buvid` 与 WBI 密钥后重试一次；WBI `img_key / sub_key` 从 `/x/web-interface/nav` 获取，按 mixin 表生成 32 位签名 key，缓存 8 小时。
@@ -36,8 +37,8 @@
 - **发现 | 榜单**：当前发现页先下线每日推荐，不声明 `recommend.daily` 与 `fm`，避免发现页显示每日推荐和私人 FM；`recommend.fm` 仍明确不支持；保留 `recommend` 发现页入口与 `chart` 音乐榜。`recommend.daily` 方法保留音乐内容过滤实现「`newlist?rid=3` 为主、旧版音乐分区榜与 `dailyCache` 补足，条目统一用 `isMusicRelated` 检查分区或标签」，待后续改名「音乐区最新」后再声明能力；榜单只保留音乐榜，不伪造热门歌单或私人 FM，不混入全站 | 鬼畜 | 舞蹈 | 游戏等非音乐榜单，排序与音乐榜以 B 站接口返回为准。
 - **音乐榜详情**：`playlist.get` 的 `trackCount` 返回实际曲目数「`tracks.length`」，不再写死 0；`charts.list` 与伪歌单详情的 `coverUrl` 统一返回空字符串「不再下发自制的 `rank_cover.jpg`，仓库内封面资产已移除」，由软件侧按「空封面」统一回退显示软件应用图标；WBI 音乐榜接口失败时回退旧版分区榜「`ranking/region`」兜底，不整页报错。
 - **MV 视频播放**：声明 `mv` 能力，每条曲目 `mvId = aid`「B 站每条曲目本身就是视频」；`mv.detail` 按 `id = aid` 取无签名 `view` 详情与单文件 mp4 播放地址「`/x/player/playurl` 带 `platform=html5 + high_quality=1 + qn=80` 取 `durl` 整段 mp4，非分离 DASH 音轨；无签名失败再回退 WBI `playurl`」，返回 `{ id, name, artistName, artistId, coverUrl, durationMs, playCount, publishTime, url, urls, headers }`，其中 `url` 为可直接播放的 mp4 直链、`urls` 为质量标签与 `backup` 候选地址、`headers` 为 `User-Agent` 与视频页 `Referer`；充电专属、付费、地区限制、不可见或取不到 `durl` 时抛出明确错误。
-- **UP 主**：主页信息卡「`card`」；UP 主作品因 Space WBI 风控，走「UP 主名称搜索 + 尽量按 mid 过滤」只读兜底。
-- **评论**：只读浏览热门 | 最新评论「WBI 主楼接口」；首版不支持发布或撤回评论，宿主内对应输入框呈只读态。
+- **UP 主**：主页信息卡「`card`」；`artist.detail` 热门视频优先走 WBI 空间投稿接口 `/x/space/wbi/arc/search?order=click`，`artist.songs` 走同接口 `order=pubdate`，按真实 `page.count` 返回总数并按 `offset / limit` 精确切片，条目统一归属当前 UP 主 `mid`；空间接口触发风控时回退「UP 主名称搜索 + 严格按 `mid` 过滤」，不塞入其他 UP 主视频，也不把部分匹配数或全局搜索条数冒充投稿总数。
+- **评论**：只读浏览热门与最新评论「WBI 主楼接口」，按 `offset` 与 `cursor.pagination_reply.next_offset` 游标续页，加载更多不重复第一页；首版不支持发布或撤回评论，宿主内对应输入框呈只读态。
 - **字幕歌词**：按 PiliPlus 方式只用 WBI 签名的 `/x/player/wbi/v2`「自动附带登录 Cookie，含 `SESSDATA`」，参数同时绑定当前视频 `bvid + aid + cid`，`cid` 与 `stream.resolve` 当前播放使用同一套解析「支持显式 `cid` 并建立 `aid + cid` 稳定映射」；每次 `lyric.get` 只读取本次响应的 `data.subtitle.subtitles` 并下载本次选中字幕项的 `subtitle_url`，不跨歌曲或分 P 缓存字幕列表。字幕选择按 `lan` 包含 `zh` 优先、人工字幕优先于 AI 字幕「`type === 1` 识别为 AI 字幕」，并转 LRC；每次请求在插件日志记录接口、`aid / bvid / cid`、HTTP status、code、字幕条数、选中字幕的 `id / lan / type` 与 `subtitle_url` 域名路径「不打印 Cookie」，未登录且无字幕时 `message` 返回「登录后可获取视频字幕歌词」，已登录但视频无字幕时返回「该视频没有字幕，暂无歌词」，不编造假歌词。
 - **歌曲百科**：从视频详情生成「视频信息 | UP 主 | 数据 | 简介」栏目。
 - **纯 JavaScript**：脚本内置 UTF-8 | MD5 等工具，无任何宿主扩展依赖；联网统一走宿主提供的 `musicHost.request`。
@@ -65,7 +66,7 @@
 
 - 单文件 JavaScript，头部 JSDoc 声明 `@id` | `@name` | `@version` | `@description` | `@author` | `@capabilities` | `@updateUrl`；
 - 导出 `module.exports = { dispatch(method, params) }`；
-- 当前 `bilibili` 插件实现的方法：`handshake`、`search.tracks` | `search.artists`「`search.users` | `search.playlists` | `search.podcastShows` 返回空」、`track.detail`、`stream.resolve`、`mv.detail`、`lyric.get`、`track.wiki`、`recommend.daily`「方法保留但不声明能力」 | `recommend.fm`「明确不支持」 | `recommend.playlists`、`playlist.hot` | `playlist.get`、`charts.list`、`artist.detail` | `artist.songs`、`comments.get`「`comments.add` | `comments.delete` 明确提示不支持」、`auth.state` | `auth.account` | `auth.cookie.help` | `auth.cookie.export` | `auth.qr.create` | `auth.qr.poll` | `auth.sms.send` | `auth.login.sms` | `auth.login.phone` | `auth.login.cookie` | `auth.logout`、`user.detail` | `user.level`、`user.follows` | `user.followers` | `user.events`、`user.subscribedArtists` | `user.subscribedAlbums`「明确不支持」、`shutdown` 等；
+- 当前 `bilibili` 插件实现的方法：`handshake`、`search.tracks` | `search.artists` | `search.users`「真实分页」，`search.playlists` | `search.podcastShows`「明确不支持」、`track.detail`、`stream.resolve`、`mv.detail`、`lyric.get`、`track.wiki`、`recommend.daily`「方法保留但不声明能力」 | `recommend.fm`「明确不支持」 | `recommend.playlists` | `playlist.hot`「返回空列表用于隐藏入口」 | `playlist.get`、`charts.list`、`artist.detail` | `artist.songs`、`comments.get`「游标分页；`comments.add` | `comments.delete` 明确提示不支持」、`auth.state` | `auth.account` | `auth.cookie.help` | `auth.cookie.export` | `auth.qr.create` | `auth.qr.poll` | `auth.sms.send` | `auth.login.sms` | `auth.login.phone` | `auth.login.cookie` | `auth.logout`、`user.detail` | `user.level`、`user.follows` | `user.followers` | `user.events`、`user.subscribedArtists` | `user.subscribedAlbums`「明确不支持」、`playlist.user` | `playlist.likedIds` | 播客相关方法 | `album.detail` | `fm.trash`「明确不支持」、`shutdown` 等；
 - 完整协议与宿主 API 见主程序仓库的 [`docs/PLUGIN_PROTOCOL.md`](https://github.com/ciaotanjiajun/Music/blob/main/docs/PLUGIN_PROTOCOL.md)。
 - 第三方可以按同一协议自写在线源插件，通过宿主插件页导入即可运行。
 
@@ -73,7 +74,7 @@
 
 推送 `main` 后由 GitHub Actions 自动发布，产物为 `bilibili.js`「内容与 `plugins/bilibili/plugin.js` 完全一致」。发布类型仅按版本号与 GitHub Pre-release 标记区分：不带 `.N` 的版本发布为普通 Release，带 `.N` 的版本发布为 Pre-release。宿主「检查更新」与「一键更新」读取 GitHub Latest Release，因此只接收未标记 Pre-release 的 Release；标记 Pre-release 的 Release 仅用于手动下载与导入。
 
-版本规则：不带 `.N` 的版本号使用实际发布当天日期 `YYYY.MM.DD`，一天最多一版；带 `.N` 的版本号使用当天日期加 `.N`「`YYYY.MM.DD.N`」，日期不随序号递增，`N` 当天递增且不复用。`2026.12.24` 已发布 `2026.12.24` 与 `2026.12.24.1` 至 `2026.12.24.4`；下一个不带 `.N` 的版本最早为 `2026.12.25`。
+版本规则：不带 `.N` 的版本号使用实际发布当天日期 `YYYY.MM.DD`，一天最多一版；带 `.N` 的版本号使用当天日期加 `.N`「`YYYY.MM.DD.N`」，日期不随序号递增，`N` 当天递增且不复用。`2026.12.24` 已发布 `2026.12.24` 与 `2026.12.24.1` 至 `2026.12.24.5`；下一个不带 `.N` 的版本最早为 `2026.12.25`。
 
 > 自 `2026.12.20.8` 起不再发布音乐榜封面资产：仓库内 `assets/rank_cover.jpg` 已移除，`charts.list` 与伪歌单详情的 `coverUrl` 返回空字符串，由软件侧统一回退显示软件应用图标。历史遗留的 `bilibili-cover` Pre-release 不再更新。
 
@@ -83,8 +84,9 @@
 - **MV 清晰度与取流**：`mv.detail` 走 `platform=html5` 单文件 mp4 通道「保证不分轨、单条直链可播」，B 站该通道最高通常为 720P；需要大会员 / 付费 / 充电专属 / 地区限制的视频取不到 `durl`，会抛出明确错误文案；多段 `durl` 时只取第 1 段。播放器拉流需带 `mv.detail` 返回的 `headers`「`User-Agent` + 视频页 `Referer`」。
 - **账号能力范围**：登录开放「扫码」「短信验证码」「账号密码」与「Cookie（`SESSDATA`）」；网页密码 / 短信接口可能要求极验人机验证或触发风控，插件会返回可读提示并引导改用扫码或 Cookie；收藏夹、歌单管理、红心、发布评论与撤回评论仍未实现，宿主会按插件声明的能力隐藏对应入口或给出明确提示。
 - **关注 | 粉丝 | 动态**：查看关注与粉丝列表需要登录 B 站账号，接口受对方隐私设置限制或风控时插件会抛明确错误，不返回空数组；B 站关注接口单页最多 50 条，粉丝接口对非本人可能只返回前 1000 名，插件按 `limit / offset` 换算跨页并记录与 `relation/stat` 的核对日志；用户动态来自公开动态流「每页约 12 条，单次最多抓取 3 页避免风控」，动态总数取 `/x/space/navnum` 的 `opus` 字段，拿不到时 `user.detail` 省略 `eventCount` 而不是硬编码 0；B 站没有订阅歌手与订阅专辑模型，`user.subscribedArtists / user.subscribedAlbums` 明确返回不支持错误。
-- **发现页每日推荐暂下线**：当前不声明 `recommend.daily` 与 `fm`，避免发现页展示每日推荐与私人 FM；`recommend.daily` 音乐区过滤方法保留待后续做好过滤并改名「音乐区最新」后再声明能力，`recommend.fm` 保持明确不支持；`charts.list` / `playlist.get` 的音乐榜接口保持不变。
-- **UP 主作品列表**：Space WBI 接口存在额外风控，当前通过搜索 UP 主名称并按 `mid` 过滤兜底，结果可能少于 UP 主主页实际投稿。
+- **账号信息字段边界**：`user.level` 已区分未登录、登录失效、接口失败并抛明确错误，不再吞错返回 `Lv.0`；但宿主账号页初始加载仍会把接口异常回退为默认对象，刷新时才会提示错误。B 站没有听歌量、升级所需听歌数与原生地区码字段，`user.level` 只返回真实等级与经验进度，`user.detail` 对无法确认的生日/地区/听歌量字段不写假 0，由宿主按缺省值显示「-」或 0。
+- **发现页每日推荐暂下线**：当前不声明 `recommend.daily` 与 `fm`，避免发现页展示每日推荐与私人 FM；`recommend.daily` 音乐区过滤方法保留待后续做好过滤并改名「音乐区最新」后再声明能力，`recommend.fm` 保持明确不支持；`charts.list` / `playlist.get` 的音乐榜接口保持不变；`recommend.playlists` 与 `playlist.hot` 返回空列表用于隐藏发现页歌单区块，不伪造歌单。
+- **UP 主作品列表**：优先走 WBI 空间投稿接口并返回真实投稿总数与分页；该接口偶发 `-352` 风控，失败时回退搜索按 `mid` 严格过滤，可能少于 UP 主主页实际投稿，此时不冒充总数，也不返回其他 UP 主视频。
 - **音质**：匿名与登录状态下可取的音轨取决于视频本身与 B 站返回的 DASH 音轨；需要登录才可看的视频或字幕不会绕开限制。
 
 ## 免责声明

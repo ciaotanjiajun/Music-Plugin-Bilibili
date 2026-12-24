@@ -1,7 +1,7 @@
 /**
  * @id bilibili
  * @name 哔哩哔哩
- * @version 2026.12.24.4
+ * @version 2026.12.24.5
  * @description 哔哩哔哩在线源
  * @author ciaotanjiajun
  * @capabilities search,track,stream,mv,lyric,recommend,recommend.public,artist,chart,user,user.follows,user.followers,user.events,wiki,auth,auth.qr,auth.sms,auth.password,auth.cookie
@@ -11,7 +11,7 @@
 // 插件版本号单一来源：头部的 @version 与 handshake 返回值都从 PLUGIN_VERSION 取。
 // 口径与主程序一致：YYYY.MM.DD（只有日期，发普通 GitHub Release）；
 // YYYY.MM.DD.N（日期后加 .N，发 Pre-release；日期不递增，N 当天递增且不复用）。
-const PLUGIN_VERSION = '2026.12.24.4';
+const PLUGIN_VERSION = '2026.12.24.5';
 
 const API_HOST = 'https://api.bilibili.com';
 const PASSPORT_HOST = 'https://passport.bilibili.com';
@@ -262,6 +262,7 @@ let viewCidCache = {};
 let artistNameCache = {};
 let videoTagCache = new Map();
 let dynamicCursorCache = new Map();
+let commentCursorCache = new Map();
 
 function loadState() {
   state = musicHost.state && typeof musicHost.state === 'object'
@@ -605,6 +606,19 @@ function parseDuration(v) {
   for (const p of parts) sec = sec * 60 + toInt(p);
   return Math.max(0, sec);
 }
+// 解析账号生日字符串（仅接受完整 YYYY-MM-DD；MM-DD 或空串缺少年份，不能伪造）。
+function parseBirthdayMs(value) {
+  const s = toStr(value).trim();
+  const m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(s);
+  if (!m) return 0;
+  const y = toInt(m[1]);
+  const mo = toInt(m[2]);
+  const d = toInt(m[3]);
+  if (y < 1900 || mo < 1 || mo > 12 || d < 1 || d > 31) return 0;
+  const dt = new Date(y, mo - 1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return 0;
+  return dt.getTime();
+}
 function fmtDuration(sec) {
   const n = Math.max(0, toInt(sec));
   const h = Math.floor(n / 3600);
@@ -833,7 +847,32 @@ async function searchVideos(keyword, page, pageSize) {
     pages: toInt(data.numPages, 1),
     page: pn,
     pageSize: ps,
+    rawCount: raw.length,
   };
+}
+
+// 全站搜索结果按音乐相关过滤后，单页条数可能少于 limit；宿主按 offset=已加载条数翻页。
+// 这里连续取原始搜索页并按过滤后的列表切片，避免 offset 对不齐导致重复返回第一页。
+async function searchTracksPage(keyword, offset, limit) {
+  const start = Math.max(0, toInt(offset));
+  const want = Math.max(1, Math.min(SEARCH_PAGE_MAX, toInt(limit, 30) || 30));
+  const rawPs = 50;
+  const filtered = [];
+  let pn = 1;
+  let pages = 1;
+  let fetchedPages = 0;
+  const maxPages = 8;
+  while (filtered.length < start + want && pn <= pages && fetchedPages < maxPages) {
+    const sr = await searchVideos(keyword, pn, rawPs);
+    if (pn === 1) pages = Math.max(1, sr.pages);
+    fetchedPages++;
+    for (const e of sr.items) filtered.push(e);
+    if (toInt(sr.rawCount, 0) === 0) break;
+    pn++;
+  }
+  const items = filtered.slice(start, start + want);
+  const hasMore = (pn <= pages && fetchedPages < maxPages) || filtered.length > start + want;
+  return { items: items, hasMore: hasMore && items.length > 0 };
 }
 
 async function searchUploaders(keyword, page, pageSize) {
@@ -1622,9 +1661,40 @@ async function fetchUserCard(mid) {
   return asMap(r.data);
 }
 
-async function searchArtistVideos(mid, offset, limit) {
-  const id = toInt(mid);
-  const ps = 50;
+// 当前登录账号的完整资料（仅本人可见，含完整生日 YYYY-MM-DD）；失败或目标不是本人时返回 null，
+// 不影响 user.detail 主流程，也不伪造生日。
+async function fetchSelfAccountProfile(uid) {
+  if (!hasLoginCookie()) return null;
+  try {
+    const r = await getJson('/x/member/web/account');
+    if (toInt(r.code) !== 0) {
+      hostLog('读取本人账号资料失败：' + apiMessage(r));
+      return null;
+    }
+    const d = asMap(r.data);
+    if (toInt(d.mid) !== toInt(uid)) return null;
+    return d;
+  } catch (e) {
+    hostLog('读取本人账号资料异常：' + msgOf(e));
+    return null;
+  }
+}
+
+function dtoTrackFromSpaceItem(raw, artistId) {
+  const m = asMap(raw);
+  const ownerMid = toInt(artistId) > 0 ? toInt(artistId) : toInt(m.mid);
+  return dtoTrackFromSearch({
+    aid: m.aid,
+    bvid: m.bvid,
+    title: m.title,
+    pic: m.pic,
+    duration: m.length,
+    // 空间投稿接口按 mid 查询，作者归属以当前 UP 主为准（合作稿的 vlist.mid 可能不同）。
+    owner: { mid: ownerMid, name: m.author },
+  });
+}
+
+async function resolveArtistName(id) {
   let name = artistNameCache[String(id)] || '';
   if (!name) {
     const data = await fetchUserCard(id);
@@ -1632,19 +1702,89 @@ async function searchArtistVideos(mid, offset, limit) {
     if (name) artistNameCache[String(id)] = name;
   }
   if (!name) throw new Error('未找到该 UP 主');
-  const pn = Math.floor(Math.max(0, toInt(offset)) / ps) + 1;
-  const sr = await searchVideos(name, pn, ps);
-  const matched = [];
-  for (const raw of sr.items) {
-    const m = asMap(raw);
-    if (toInt(m.mid) === id) matched.push(dtoTrackFromSearch(m));
+  return name;
+}
+
+// UP 主投稿：优先走 WBI 空间投稿接口（按真实 UP 主 mid 查询，page.count 为投稿总数），
+// 支持按 offset/limit 精确切片与 order=pubdate/click；空间接口失败时才退回搜索严格按 mid 过滤，
+// 绝不把其他 UP 主的视频塞进结果，也不把全局搜索条数当成 UP 主投稿总数。
+async function searchArtistVideos(mid, offset, limit, order) {
+  const id = toInt(mid);
+  if (id <= 0) throw new Error('无效的 UP 主 ID');
+  const start = Math.max(0, toInt(offset));
+  const want = Math.max(1, Math.min(100, toInt(limit, 50) || 50));
+  const ord = toStr(order, 'pubdate') || 'pubdate';
+  const ps = 50;
+  try {
+    const items = [];
+    let total = -1;
+    let page = Math.floor(start / ps) + 1;
+    let skip = start % ps;
+    let guard = 0;
+    let moreFromPages = false;
+    while (items.length < want && guard < 20) {
+      guard++;
+      const r = await getWbiJson('/x/space/wbi/arc/search', {
+        mid: id,
+        pn: page,
+        ps: ps,
+        order: ord,
+      });
+      if (toInt(r.code) !== 0) {
+        throw new Error('获取 UP 主视频失败：' + apiMessage(r));
+      }
+      const data = asMap(r.data);
+      const list = asMap(data.list);
+      const pageInfo = asMap(data.page);
+      const count = optionalInt(pageInfo, ['count', 'total']);
+      if (total < 0) total = count === null ? 0 : count;
+      const vlist = asList(list.vlist);
+      for (let i = skip; i < vlist.length && items.length < want; i++) {
+        const t = dtoTrackFromSpaceItem(vlist[i], id);
+        if (t.id > 0) items.push(t);
+      }
+      skip = 0;
+      const fetchedCount = (page - 1) * ps + vlist.length;
+      if (vlist.length === 0 || vlist.length < ps || (total > 0 && fetchedCount >= total)) {
+        moreFromPages = false;
+        break;
+      }
+      page++;
+      moreFromPages = true;
+    }
+    const consumed = start + items.length;
+    const hasMore = total > 0 ? consumed < total : moreFromPages;
+    return {
+      items: items,
+      total: total > 0 ? total : items.length,
+      hasMore: hasMore && items.length > 0,
+    };
+  } catch (e) {
+    hostLog('UP 主投稿接口失败，回退搜索严格过滤 mid=' + id + '：' + msgOf(e));
+    const name = await resolveArtistName(id);
+    const matched = [];
+    let pn = 1;
+    let pages = 1;
+    let guard = 0;
+    while (matched.length < start + want && pn <= pages && guard < 4) {
+      guard++;
+      const sr = await searchVideos(name, pn, 50);
+      if (pn === 1) pages = Math.max(1, sr.pages);
+      for (const raw of sr.items) {
+        const m = asMap(raw);
+        if (toInt(m.mid) === id) matched.push(dtoTrackFromSearch(m));
+      }
+      if (toInt(sr.rawCount, 0) === 0) break;
+      pn++;
+    }
+    const items = matched.slice(start, start + want);
+    return {
+      items: items,
+      // 搜索回退只能拿到部分投稿，不把部分匹配数冒充 UP 主投稿总数。
+      total: 0,
+      hasMore: (pn <= pages || matched.length > start + want) && items.length > 0,
+    };
   }
-  const items = matched.length ? matched : (pn === 1 ? sr.items.slice(0, ps).map((e) => dtoTrackFromSearch(e)) : []);
-  return {
-    items: items,
-    total: sr.total,
-    hasMore: pn < sr.pages && items.length > 0,
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1668,21 +1808,62 @@ function dtoComment(raw) {
   };
 }
 
+// 评论按 offset 游标翻页：B 站主评论接口用 cursor.pagination_reply.next_offset 作为下一页游标，
+// 按 aid+offset 缓存游标，宿主“加载更多”传 offset=已加载条数时可直接续页；缓存缺失时从首页步行重建。
 async function fetchComments(aid, limit, offset) {
   const id = toInt(aid);
-  const wbi = await getWbiJson('/x/v2/reply/wbi/main', {
-    oid: id,
-    type: 1,
-    mode: 3,
-    plat: 1,
-    web_location: 1315875,
-    pagination_str: JSON.stringify({ offset: '' }),
-  });
-  if (toInt(wbi.code) !== 0) throw new Error('评论加载失败：' + apiMessage(wbi));
-  const data = asMap(wbi.data);
-  const hot = asList(data.top_replies).map(dtoComment);
-  const items = asList(data.replies).map(dtoComment);
-  const allCount = toInt(asMap(data.cursor).all_count, items.length);
+  if (id <= 0) throw new Error('无效的视频 ID');
+  const off = Math.max(0, toInt(offset));
+  const lim = Math.max(1, Math.min(20, toInt(limit, 20) || 20));
+  const fetchPage = async (cursor) => {
+    const r = await getWbiJson('/x/v2/reply/wbi/main', {
+      oid: id,
+      type: 1,
+      mode: 3,
+      plat: 1,
+      web_location: 1315875,
+      pagination_str: JSON.stringify({ offset: cursor }),
+    });
+    if (toInt(r.code) !== 0) throw new Error('评论加载失败：' + apiMessage(r));
+    return asMap(r.data);
+  };
+  const rememberNext = (nextOffset, nextCursor) => {
+    if (!nextCursor) return;
+    if (commentCursorCache.size > 200) commentCursorCache.clear();
+    commentCursorCache.set(id + ':' + nextOffset, nextCursor);
+  };
+  let cursor = '';
+  if (off > 0) {
+    cursor = toStr(commentCursorCache.get(id + ':' + off));
+    if (!cursor) {
+      let walkCursor = '';
+      let walked = 0;
+      for (let step = 0; step < 10 && walked < off; step++) {
+        const dd = await fetchPage(walkCursor);
+        const reps = asList(dd.replies);
+        const next = toStr(asMap(asMap(dd.cursor).pagination_reply).next_offset);
+        if (!reps.length || !next) break;
+        const nextOff = walked + reps.length;
+        rememberNext(nextOff, next);
+        if (nextOff === off) { cursor = next; break; }
+        if (nextOff > off) break;
+        walked = nextOff;
+        walkCursor = next;
+      }
+      if (!cursor) {
+        hostLog('评论加载更多：找不到 offset=' + off + ' 对应的游标，返回空页');
+        return { hot: [], items: [], total: 0 };
+      }
+    }
+  }
+  const data = await fetchPage(cursor);
+  const rawItems = asList(data.replies);
+  const hot = off > 0 ? [] : asList(data.top_replies).map(dtoComment);
+  const items = rawItems.slice(0, lim).map(dtoComment);
+  const cursorData = asMap(data.cursor);
+  const allCount = toInt(cursorData.all_count, items.length);
+  const next = toStr(asMap(cursorData.pagination_reply).next_offset);
+  if (next && rawItems.length > 0) rememberNext(off + rawItems.length, next);
   return { hot: hot, items: items, total: allCount };
 }
 
@@ -2567,10 +2748,10 @@ async function dispatch(method, p) {
     case 'search.tracks': {
       const limit = Math.max(1, Math.min(SEARCH_PAGE_MAX, i('limit', 30) || 30));
       const offset = Math.max(0, i('offset'));
-      const pn = Math.floor(offset / limit) + 1;
-      const sr = await searchVideos(s('q'), pn, limit);
-      const items = sr.items.slice(0, limit).map((e) => dtoTrackFromSearch(e));
-      return pageResult(items, sr.total, offset, limit, pn < sr.pages && items.length > 0);
+      const r = await searchTracksPage(s('q'), offset, limit);
+      const items = r.items.map((e) => dtoTrackFromSearch(e));
+      // 全站搜索的全局条数包含非音乐视频，不能当过滤后的总数；total 留 0 让宿主按实际列表计数。
+      return { items: items, total: 0, hasMore: r.hasMore && items.length > 0 };
     }
     case 'search.artists': {
       const limit = Math.max(1, Math.min(SEARCH_PAGE_MAX, i('limit', 30) || 30));
@@ -2590,23 +2771,53 @@ async function dispatch(method, p) {
       }).filter((e) => e.id > 0);
       return pageResult(items, sr.total, offset, limit, pn < sr.pages && items.length > 0);
     }
-    case 'search.users':
-      return { items: [], total: 0, hasMore: false };
+    case 'search.users': {
+      const limit = Math.max(1, Math.min(SEARCH_PAGE_MAX, i('limit', 30) || 30));
+      const offset = Math.max(0, i('offset'));
+      const pn = Math.floor(offset / limit) + 1;
+      const sr = await searchUploaders(s('q'), pn, limit);
+      const seen = new Set();
+      const items = [];
+      for (const raw of sr.items) {
+        const m = asMap(raw);
+        const mid = toInt(m.mid);
+        if (mid <= 0 || seen.has(mid)) continue;
+        seen.add(mid);
+        const user = {
+          userId: mid,
+          nickname: toStr(m.uname, '未知UP主'),
+          avatarUrl: fixUrl(m.upic),
+          signature: toStr(m.usign),
+        };
+        const fans = optionalInt(m, ['fans']);
+        if (fans !== null) user.followeds = fans;
+        items.push(user);
+        if (items.length >= limit) break;
+      }
+      return pageResult(items, sr.total, offset, limit, pn < sr.pages && items.length > 0);
+    }
     case 'search.playlists':
-      return { items: [], total: 0, hasMore: false };
+      throw new Error('哔哩哔哩不支持歌单搜索');
     case 'search.podcastShows':
-      return { items: [], total: 0, hasMore: false };
+      throw new Error('哔哩哔哩不支持播客搜索');
 
     // ---------------- 曲目 ----------------
     case 'track.detail': {
       const out = [];
+      let attempted = 0;
+      let lastErr = null;
       for (const id of ints('ids')) {
+        attempted++;
         try {
           const d = await ensureView(id);
           out.push(dtoTrackFromView(d));
         } catch (e) {
+          lastErr = e;
           hostLog('track.detail 失败 ' + id + '：' + (e && e.message ? e.message : e));
         }
+      }
+      if (!out.length && attempted > 0 && lastErr) {
+        throw new Error('获取歌曲详情失败：' + msgOf(lastErr));
       }
       return out;
     }
@@ -2653,6 +2864,9 @@ async function dispatch(method, p) {
       throw new Error('哔哩哔哩没有私人FM');
     case 'recommend.playlists':
     case 'playlist.hot':
+      // 未声明 playlist 能力；发现页无条件调用这两个方法并用空列表隐藏“推荐/热门歌单”区块。
+      // 保留空列表是为了隐藏不支持入口；不伪造任何歌单数据。
+      hostLog(method + '：哔哩哔哩不支持歌单推荐，返回空列表隐藏入口');
       return [];
     case 'charts.list':
       return CHARTS.map((c) => ({
@@ -2671,9 +2885,8 @@ async function dispatch(method, p) {
       return { info: dtoPseudoPlaylist(detail.playlist), tracks: detail.tracks };
     }
     case 'playlist.user':
-      return [];
     case 'playlist.likedIds':
-      return [];
+      throw new Error('哔哩哔哩不支持用户歌单与喜欢的歌曲');
     case 'playlist.create':
       throw new Error('B站插件首版暂不支持新建歌单');
     case 'playlist.tracks':
@@ -2698,25 +2911,24 @@ async function dispatch(method, p) {
         avatarUrl: fixUrl(card.face),
         briefDesc: toStr(card.sign),
         albumCount: 0,
-        mvCount: 0,
+        // B站没有专辑模型，mvCount 映射为该 UP 主真实投稿视频数。
+        mvCount: Math.max(0, toInt(data.archive_count, 0)),
       };
       let hotSongs = [];
       try {
-        const sr = await searchVideos(name, 1, 30);
-        const matched = [];
-        for (const raw of sr.items) {
-          if (toInt(asMap(raw).mid) === mid) matched.push(dtoTrackFromSearch(raw));
-        }
-        const list = matched.length ? matched : sr.items.slice(0, 20).map((e) => dtoTrackFromSearch(e));
-        hotSongs = list.slice(0, 20);
+        // 热门视频按 B 站空间接口播放量倒序取前 20 条；拿不到时宁可空列表也不塞入其他 UP 主视频。
+        const r = await searchArtistVideos(mid, 0, 20, 'click');
+        hotSongs = r.items.slice(0, 20);
       } catch (e) {
-        hostLog('UP 主热门视频失败：' + (e && e.message ? e.message : e));
+        hostLog('UP 主热门视频失败：' + msgOf(e));
       }
       return { artist: artist, hotSongs: hotSongs };
     }
     case 'artist.songs': {
-      const r = await searchArtistVideos(i('id'), i('offset'), i('limit', 50));
-      return pageResult(r.items, r.total, i('offset'), 50, r.hasMore);
+      const limit = Math.max(1, Math.min(100, i('limit', 50) || 50));
+      const offset = Math.max(0, i('offset'));
+      const r = await searchArtistVideos(i('id'), offset, limit, 'pubdate');
+      return pageResult(r.items, r.total, offset, limit, r.hasMore);
     }
 
     // ---------------- 账号（扫码 / 短信 / 密码 / Cookie / 退出） ----------------
@@ -2766,10 +2978,12 @@ async function dispatch(method, p) {
           hostLog('最近在听：加载失败，返回空列表：' + msgOf(e));
           return [];
         }),
+        fetchSelfAccountProfile(uid),
       ]);
       const stat = results[0];
       const nav = results[1];
       const recentSongs = results[2];
+      const selfProfile = results[3];
       const follows = stat && stat.following !== null ? stat.following : toInt(card.attention);
       const followeds = stat && stat.follower !== null
         ? stat.follower : toInt(card.fans, toInt(data.follower));
@@ -2781,24 +2995,47 @@ async function dispatch(method, p) {
         signature: toStr(card.sign),
         follows: follows,
         followeds: followeds,
-        listenSongs: 0,
-        birthdayMs: 0,
-        province: 0,
-        city: 0,
         recentSongs: recentSongs,
       };
+      // 生日只接受真实完整日期：本人优先 /x/member/web/account，其他账号看卡片 birthday；
+      // 拿不到（隐私或字段为空）就不写 birthdayMs，B站不提供原生地区码/listenSongs 也不伪造 0。
+      const birthdayText = selfProfile
+        ? toStr(selfProfile.birthday, toStr(card.birthday))
+        : toStr(card.birthday);
+      const birthdayMs = parseBirthdayMs(birthdayText);
+      if (birthdayMs > 0) detail.birthdayMs = birthdayMs;
       // 只有从 /x/space/navnum 拿到真实动态数时才写 eventCount，不用 0 伪装未知值。
       if (eventCount !== null) detail.eventCount = eventCount;
       return detail;
     }
     case 'user.level': {
-      let level = 0;
+      if (!hasLoginCookie()) {
+        throw new Error('查看账号等级需要先登录哔哩哔哩账号');
+      }
+      let nav;
       try {
-        const nav = await getJson('/x/web-interface/nav');
-        const info = asMap(asMap(nav.data).level_info);
-        level = toInt(info.current_level);
-      } catch (_) {}
-      return { level: level, progress: 0, listenSongs: 0, nextPlayCount: 0 };
+        nav = await getJson('/x/web-interface/nav');
+      } catch (e) {
+        throw new Error('获取账号等级失败：' + msgOf(e));
+      }
+      const code = toInt(nav.code, -1);
+      if (code === -101) throw new Error('登录已失效，请重新登录哔哩哔哩账号');
+      if (code !== 0) throw new Error('获取账号等级失败：' + apiMessage(nav));
+      const navData = asMap(nav.data);
+      if (navData.isLogin !== true) throw new Error('登录已失效，请重新登录哔哩哔哩账号');
+      const info = asMap(navData.level_info);
+      const level = optionalInt(info, ['current_level']);
+      if (level === null || level < 0) throw new Error('获取账号等级失败：缺少等级信息');
+      const curExp = toInt(info.current_exp);
+      const minExp = toInt(info.current_min);
+      const nextExp = toInt(info.next_exp);
+      let progress = 0;
+      if (nextExp > minExp) {
+        progress = Math.max(0, Math.min(1, (curExp - minExp) / (nextExp - minExp)));
+      }
+      // B站没有听歌量/听歌升级所需次数接口，不返回伪造的 listenSongs / nextPlayCount；
+      // 等级与经验进度来自 /x/web-interface/nav 的真实 level_info。
+      return { level: level, progress: Number(progress.toFixed(4)) };
     }
     case 'user.follows':
       return await fetchRelationList('followings', i('uid'), i('limit', 30), i('offset'));
@@ -2820,17 +3057,17 @@ async function dispatch(method, p) {
     case 'comments.delete':
       throw new Error('B站插件首版暂不支持发表或撤回评论');
 
-    // ---------------- 播客 / 专辑（无对应模型，返回空） ----------------
+    // ---------------- 播客 / 专辑（B站无对应模型，明确报不支持） ----------------
     case 'recommendPodcasts':
     case 'podcast.recommend':
     case 'podcast.episodes':
     case 'podcast.subscribed':
     case 'podcast.recentVoices':
-      return [];
+      throw new Error('哔哩哔哩不支持播客功能');
     case 'album.detail':
-      throw new Error('B站插件暂不支持专辑详情');
+      throw new Error('哔哩哔哩不支持专辑详情');
     case 'fm.trash':
-      return { ok: true };
+      throw new Error('哔哩哔哩没有私人FM');
   }
   const err = new Error('method not found: ' + method);
   err.code = -32601;

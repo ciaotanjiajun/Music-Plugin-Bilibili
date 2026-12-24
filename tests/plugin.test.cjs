@@ -1050,3 +1050,295 @@ test('user.events：接口错误抛明确错误；订阅歌手与专辑不再返
     /暂不支持/,
   );
 });
+
+test('search.users：调用真实用户搜索、映射 SourceUserInfo 并去重', async () => {
+  let searchParams = null;
+  const ctx = createPlugin(baseHandler({
+    '/x/web-interface/wbi/search/type': async ({ url }) => {
+      searchParams = Object.fromEntries(url.searchParams.entries());
+      return jsonResponse({
+        code: 0,
+        data: {
+          numResults: 3,
+          numPages: 1,
+          result: [
+            { mid: 1475762, uname: '音乐', usign: '', upic: '//i0.hdslb.com/face.webp', fans: 599 },
+            { mid: 32708543, uname: '大家的音乐机', usign: '音乐区官方账号就是在下！', upic: 'http://i0.hdslb.com/face2.jpg', fans: 1605079 },
+            { mid: 1475762, uname: '重复用户', usign: '重复', upic: '//dup.jpg' },
+          ],
+        },
+      });
+    },
+  }));
+  const page = await ctx.plugin.dispatch('search.users', { q: '音乐', limit: 30, offset: 0 });
+  assert.equal(searchParams.search_type, 'bili_user');
+  assert.equal(searchParams.keyword, '音乐');
+  assert.equal(searchParams.page, '1');
+  assert.equal(page.total, 3);
+  assert.equal(page.hasMore, false);
+  assert.deepEqual(page.items, [
+    {
+      userId: 1475762,
+      nickname: '音乐',
+      avatarUrl: 'https://i0.hdslb.com/face.webp',
+      signature: '',
+      followeds: 599,
+    },
+    {
+      userId: 32708543,
+      nickname: '大家的音乐机',
+      avatarUrl: 'https://i0.hdslb.com/face2.jpg',
+      signature: '音乐区官方账号就是在下！',
+      followeds: 1605079,
+    },
+  ]);
+});
+
+test('user.level：未登录/登录失效/接口失败抛明确错误，成功时映射真实等级与经验进度', async () => {
+  const anon = createPlugin(baseHandler());
+  await assert.rejects(
+    () => anon.plugin.dispatch('user.level', {}),
+    /查看账号等级需要先登录哔哩哔哩账号/,
+  );
+
+  const state = { cookies: { SESSDATA: 'level-sess', buvid3: 'B3TEST', b_nut: '1' } };
+  const ok = createPlugin(baseHandler({
+    '/x/web-interface/nav': async () => jsonResponse({
+      code: 0,
+      data: {
+        isLogin: true,
+        mid: 10001,
+        level_info: { current_level: 5, current_min: 0, current_exp: 500, next_exp: 1000 },
+      },
+    }),
+  }), state);
+  const lv = await ok.plugin.dispatch('user.level', {});
+  assert.equal(lv.level, 5);
+  assert.equal(lv.progress, 0.5);
+  assert.equal(Object.prototype.hasOwnProperty.call(lv, 'listenSongs'), false,
+    'B站没有听歌量字段时不应返回伪造 0');
+  assert.equal(Object.prototype.hasOwnProperty.call(lv, 'nextPlayCount'), false);
+  assert.ok(ok.logs.every((line) => !line.includes('level-sess')));
+
+  const expired = createPlugin(baseHandler({
+    '/x/web-interface/nav': async () => jsonResponse({ code: -101, message: '账号未登录' }),
+  }), state);
+  await assert.rejects(
+    () => expired.plugin.dispatch('user.level', {}),
+    /登录已失效，请重新登录哔哩哔哩账号/,
+  );
+
+  const broken = createPlugin(baseHandler({
+    '/x/web-interface/nav': async () => jsonResponse({ code: -400, message: '请求错误' }),
+  }), state);
+  await assert.rejects(
+    () => broken.plugin.dispatch('user.level', {}),
+    /获取账号等级失败/,
+  );
+});
+
+test('user.detail：生日只映射真实完整日期，不伪造地区/听歌量假 0', async () => {
+  const anon = createPlugin(baseHandler({
+    '/x/web-interface/card': async () => jsonResponse({
+      code: 0,
+      data: { card: { mid: 20002, name: '匿名用户', face: '//face.jpg', birthday: '', place: '' } },
+    }),
+  }));
+  const anonDetail = await anon.plugin.dispatch('user.detail', { uid: 20002 });
+  assert.equal(anonDetail.nickname, '匿名用户');
+  for (const k of ['birthdayMs', 'province', 'city', 'listenSongs']) {
+    assert.equal(Object.prototype.hasOwnProperty.call(anonDetail, k), false,
+      '拿不到真实字段时不应返回假 0：' + k);
+  }
+
+  const state = { cookies: { SESSDATA: 'detail-sess', buvid3: 'B3TEST', b_nut: '1' } };
+  const selfCtx = createPlugin(baseHandler({
+    '/x/web-interface/card': async () => jsonResponse({
+      code: 0,
+      data: { card: { mid: 10001, name: '本人', face: '//face.jpg', birthday: '' } },
+    }),
+    '/x/member/web/account': async ({ cookie }) => {
+      assert.match(cookie, /SESSDATA=detail-sess/);
+      return jsonResponse({
+        code: 0,
+        data: { mid: 10001, uname: '本人', birthday: '2002-03-05' },
+      });
+    },
+  }), state);
+  const selfDetail = await selfCtx.plugin.dispatch('user.detail', { uid: 10001 });
+  assert.ok(selfDetail.birthdayMs > 0);
+  const bd = new Date(selfDetail.birthdayMs);
+  assert.equal(bd.getFullYear(), 2002);
+  assert.equal(bd.getMonth(), 2);
+  assert.equal(bd.getDate(), 5);
+  assert.equal(Object.prototype.hasOwnProperty.call(selfDetail, 'province'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(selfDetail, 'city'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(selfDetail, 'listenSongs'), false);
+
+  const failedBirthday = createPlugin(baseHandler({
+    '/x/web-interface/card': async () => jsonResponse({
+      code: 0,
+      data: { card: { mid: 10001, name: '本人', face: '//face.jpg' } },
+    }),
+    '/x/member/web/account': async () => jsonResponse({ code: -101, message: '账号未登录' }),
+  }), state);
+  const fallbackDetail = await failedBirthday.plugin.dispatch('user.detail', { uid: 10001 });
+  assert.equal(fallbackDetail.nickname, '本人');
+  assert.equal(Object.prototype.hasOwnProperty.call(fallbackDetail, 'birthdayMs'), false);
+  assert.match(failedBirthday.logs.join('\n'), /读取本人账号资料失败/);
+});
+
+test('artist.detail / artist.songs：真实空间投稿、按 offset/limit 分页且不混入其他 UP 主', async () => {
+  const spaceCalls = [];
+  const vlist = [
+    { aid: 9101, bvid: 'BV9101', title: '歌曲1', pic: '//c1.jpg', length: '02:00', mid: 9001, author: '音乐UP' },
+    { aid: 9102, bvid: 'BV9102', title: '歌曲2', pic: '//c2.jpg', length: '03:10', mid: 9001, author: '音乐UP' },
+    { aid: 9103, bvid: 'BV9103', title: '歌曲3', pic: '//c3.jpg', length: '01:05', mid: 13839125, author: '音乐UP' },
+  ];
+  const ctx = createPlugin(baseHandler({
+    '/x/web-interface/card': async () => jsonResponse({
+      code: 0,
+      data: {
+        card: { mid: 9001, name: '音乐UP', face: '//face.jpg', sign: '简介' },
+        archive_count: 3,
+      },
+    }),
+    '/x/space/wbi/arc/search': async ({ url }) => {
+      const params = Object.fromEntries(url.searchParams.entries());
+      spaceCalls.push(params);
+      return jsonResponse({
+        code: 0,
+        data: {
+          page: { pn: Number(params.pn), ps: Number(params.ps), count: 3 },
+          list: { vlist: params.order === 'click' ? vlist.slice(0, 2) : vlist },
+        },
+      });
+    },
+  }));
+
+  const detail = await ctx.plugin.dispatch('artist.detail', { id: 9001 });
+  assert.equal(detail.artist.id, 9001);
+  assert.equal(detail.artist.name, '音乐UP');
+  assert.equal(detail.artist.albumCount, 0);
+  assert.equal(detail.artist.mvCount, 3);
+  assert.deepEqual(detail.hotSongs.map((t) => t.id), [9101, 9102]);
+  assert.ok(detail.hotSongs.every((t) => t.artists[0].id === 9001));
+  assert.equal(spaceCalls[0].mid, '9001');
+  assert.equal(spaceCalls[0].order, 'click');
+  assert.ok(spaceCalls[0].w_rid, '空间投稿接口应走 WBI 签名');
+
+  const first = await ctx.plugin.dispatch('artist.songs', { id: 9001, offset: 0, limit: 2 });
+  assert.deepEqual(first.items.map((t) => t.id), [9101, 9102]);
+  assert.equal(first.total, 3);
+  assert.equal(first.hasMore, true);
+  assert.ok(first.items.every((t) => t.artists[0].id === 9001));
+  const firstSong = first.items[0];
+  assert.equal(firstSong.artists[0].name, '音乐UP');
+  assert.equal(firstSong.coverUrl, 'https://c1.jpg');
+  assert.equal(firstSong.durationMs, 120000);
+
+  const second = await ctx.plugin.dispatch('artist.songs', { id: 9001, offset: 2, limit: 2 });
+  assert.deepEqual(second.items.map((t) => t.id), [9103]);
+  assert.equal(second.items[0].artists[0].id, 9001, '空间投稿条目统一归属当前 UP 主');
+  assert.equal(second.total, 3);
+  assert.equal(second.hasMore, false);
+});
+
+test('artist.songs：空间接口失败时回退搜索仍严格按 mid 过滤，不返回其他 UP 主视频', async () => {
+  const ctx = createPlugin(baseHandler({
+    '/x/web-interface/card': async () => jsonResponse({
+      code: 0,
+      data: { card: { mid: 9001, name: '音乐UP', face: '//face.jpg' } },
+    }),
+    '/x/space/wbi/arc/search': async () => jsonResponse({ code: -352, message: '风控校验失败' }),
+    '/x/web-interface/wbi/search/type': async () => jsonResponse({
+      code: 0,
+      data: {
+        numResults: 3,
+        numPages: 1,
+        result: [
+          { aid: 9201, bvid: 'BV9201', title: '本人音乐', tid: 3, tname: '音乐', duration: 60, pic: '//c', mid: 9001, author: '音乐UP' },
+          { aid: 9202, bvid: 'BV9202', title: '他人音乐', tid: 3, tname: '音乐', duration: 60, pic: '//c', mid: 777, author: '其他UP' },
+          { aid: 9203, bvid: 'BV9203', title: '科普', tid: 21, tname: '知识', tag: '科普', duration: 60, pic: '//c', mid: 9001, author: '音乐UP' },
+        ],
+      },
+    }),
+  }));
+  const page = await ctx.plugin.dispatch('artist.songs', { id: 9001, offset: 0, limit: 20 });
+  assert.deepEqual(page.items.map((t) => t.id), [9201]);
+  assert.ok(page.items.every((t) => t.artists[0].id === 9001));
+  assert.equal(page.total, 0, '搜索回退不能把部分匹配数冒充投稿总数');
+  assert.match(ctx.logs.join('\n'), /UP 主投稿接口失败，回退搜索严格过滤 mid=9001/);
+
+  const detail = await ctx.plugin.dispatch('artist.detail', { id: 9001 });
+  assert.deepEqual(detail.hotSongs.map((t) => t.artists[0].id), [9001]);
+});
+
+test('未支持的方法抛明确错误，不再返回空数组或假成功占位', async () => {
+  const ctx = createPlugin(baseHandler());
+  const cases = [
+    ['search.playlists', { q: '测试' }, /不支持歌单搜索/],
+    ['search.podcastShows', { q: '测试' }, /不支持播客搜索/],
+    ['playlist.user', { uid: 10001 }, /不支持用户歌单/],
+    ['playlist.likedIds', { uid: 10001 }, /不支持用户歌单/],
+    ['podcast.recommend', {}, /不支持播客功能/],
+    ['podcast.episodes', { id: 1 }, /不支持播客功能/],
+    ['podcast.subscribed', {}, /不支持播客功能/],
+    ['podcast.recentVoices', {}, /不支持播客功能/],
+    ['recommendPodcasts', {}, /不支持播客功能/],
+    ['album.detail', { id: 1 }, /不支持专辑详情/],
+    ['fm.trash', { id: 1 }, /没有私人FM/],
+  ];
+  for (const [method, params, pattern] of cases) {
+    await assert.rejects(() => ctx.plugin.dispatch(method, params), pattern, method);
+  }
+  // 发现页会无条件调用这两个方法并以空列表隐藏区块，保留空列表但不伪造歌单。
+  assert.deepEqual(await ctx.plugin.dispatch('recommend.playlists', {}), []);
+  assert.deepEqual(await ctx.plugin.dispatch('playlist.hot', {}), []);
+  assert.match(ctx.logs.join('\n'), /不支持歌单推荐，返回空列表隐藏入口/);
+});
+
+test('comments.get：按 offset 游标续页，加载更多不再重复第一页', async () => {
+  const cursors = [];
+  const makeReply = (id, text) => ({
+    rpid_str: String(id),
+    member: { mid: id, uname: '用户' + id, avatar: '//face.jpg' },
+    content: { message: text },
+    reply_control: { location: 'IP属地：广东' },
+    like: 1,
+    ctime: 1700000000,
+  });
+  const ctx = createPlugin(baseHandler({
+    '/x/v2/reply/wbi/main': async ({ url }) => {
+      const ps = JSON.parse(url.searchParams.get('pagination_str'));
+      cursors.push(ps.offset);
+      if (!ps.offset) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            top_replies: [],
+            replies: [makeReply(1, '第一条评论')],
+            cursor: { all_count: 2, pagination_reply: { next_offset: 'CURSOR-PAGE-2' } },
+          },
+        });
+      }
+      if (ps.offset === 'CURSOR-PAGE-2') {
+        return jsonResponse({
+          code: 0,
+          data: {
+            replies: [makeReply(2, '第二条评论')],
+            cursor: { all_count: 2, pagination_reply: { next_offset: '' } },
+          },
+        });
+      }
+      throw new Error('unexpected cursor ' + ps.offset);
+    },
+  }));
+  const first = await ctx.plugin.dispatch('comments.get', { id: 1001, limit: 20, offset: 0 });
+  assert.deepEqual(first.items.map((c) => c.commentId), ['1']);
+  assert.equal(first.total, 2);
+  const more = await ctx.plugin.dispatch('comments.get', { id: 1001, limit: 20, offset: 1 });
+  assert.deepEqual(more.items.map((c) => c.commentId), ['2']);
+  assert.equal(more.hot.length, 0);
+  assert.deepEqual(cursors, ['', 'CURSOR-PAGE-2']);
+});
