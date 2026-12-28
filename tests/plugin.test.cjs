@@ -156,7 +156,7 @@ function loggedInState() {
 test('handshake 声明登录能力与只读收藏夹，不声明每日推荐与 FM', async () => {
   const ctx = createPlugin(baseHandler());
   const hs = await ctx.plugin.dispatch('handshake', {});
-  assert.equal(hs.plugin.version, '2026.12.28.1');
+  assert.equal(hs.plugin.version, '2026.12.29');
   assert.equal(hs.protocol, 1);
   assert.ok(hs.capabilities.includes('auth.qr'));
   assert.ok(hs.capabilities.includes('auth.sms'));
