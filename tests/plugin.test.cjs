@@ -72,6 +72,37 @@ function viewPayload() {
   };
 }
 
+function favoriteInfoPayload(mediaCount) {
+  return {
+    id: 4898674543,
+    fid: 48986745,
+    mid: 10001,
+    attr: 0,
+    title: '默认收藏夹',
+    cover: 'http://i1.hdslb.com/fav.jpg',
+    upper: { mid: 10001, name: '测试用户', face: 'https://i1.hdslb.com/up.jpg' },
+    intro: '',
+    media_count: mediaCount,
+    state: 0,
+    fav_state: 0,
+  };
+}
+
+function favoriteMediaPayload(overrides) {
+  return Object.assign({
+    id: 1001,
+    type: 2,
+    title: '测试收藏视频',
+    cover: '//i1.hdslb.com/cover.jpg',
+    duration: 200,
+    upper: { mid: 9, name: '音乐UP', face: '//i1.hdslb.com/face.jpg' },
+    tid: 3,
+    tname: '音乐',
+    bvid: 'BV1fav1001',
+    ugc: { first_cid: 2002 },
+  }, overrides || {});
+}
+
 function baseHandler(extra) {
   const routes = extra || {};
   return async ({ url, opts, cookie }) => {
@@ -115,9 +146,17 @@ function cookieSet(list) {
   return { 'set-cookie': list.join(', ') };
 }
 
-test('handshake 声明登录能力，不声明每日推荐与 FM', async () => {
+function loggedInState() {
+  return {
+    cookies: { SESSDATA: 'good-sess', buvid3: 'B3TEST', b_nut: '1' },
+    buvidActivated: true,
+  };
+}
+
+test('handshake 声明登录能力与只读收藏夹，不声明每日推荐与 FM', async () => {
   const ctx = createPlugin(baseHandler());
   const hs = await ctx.plugin.dispatch('handshake', {});
+  assert.equal(hs.plugin.version, '2026.12.28.1');
   assert.equal(hs.protocol, 1);
   assert.ok(hs.capabilities.includes('auth.qr'));
   assert.ok(hs.capabilities.includes('auth.sms'));
@@ -127,6 +166,12 @@ test('handshake 声明登录能力，不声明每日推荐与 FM', async () => {
   assert.ok(!hs.capabilities.includes('fm'));
   assert.ok(hs.capabilities.includes('recommend'));
   assert.ok(hs.capabilities.includes('chart'));
+  assert.ok(hs.capabilities.includes('playlist'));
+  assert.ok(hs.capabilities.includes('playlist.readOnly'));
+  assert.ok(hs.capabilities.includes('playlist.sections'));
+  assert.ok(hs.capabilities.includes('playlist.collected'));
+  assert.ok(!hs.capabilities.includes('playlist.created'));
+  assert.ok(!hs.capabilities.includes('playlist.liked'));
   assert.ok(hs.capabilities.includes('user.follows'));
   assert.ok(hs.capabilities.includes('user.followers'));
   assert.ok(hs.capabilities.includes('user.events'));
@@ -1279,8 +1324,7 @@ test('未支持的方法抛明确错误，不再返回空数组或假成功占�
   const cases = [
     ['search.playlists', { q: '测试' }, /不支持歌单搜索/],
     ['search.podcastShows', { q: '测试' }, /不支持播客搜索/],
-    ['playlist.user', { uid: 10001 }, /不支持用户歌单/],
-    ['playlist.likedIds', { uid: 10001 }, /不支持用户歌单/],
+    ['playlist.likedIds', { uid: 10001 }, /未声明 playlist\.liked|不支持/],
     ['podcast.recommend', {}, /不支持播客功能/],
     ['podcast.episodes', { id: 1 }, /不支持播客功能/],
     ['podcast.subscribed', {}, /不支持播客功能/],
@@ -1341,4 +1385,347 @@ test('comments.get：按 offset 游标续页，加载更多不再重复第一页
   assert.deepEqual(more.items.map((c) => c.commentId), ['2']);
   assert.equal(more.hot.length, 0);
   assert.deepEqual(cursors, ['', 'CURSOR-PAGE-2']);
+});
+
+test('playlist.user：要求登录，读取真实收藏夹列表并包含默认收藏夹', async () => {
+  const anon = createPlugin(baseHandler());
+  await assert.rejects(
+    () => anon.plugin.dispatch('playlist.user', { uid: 10001 }),
+    /请先登录哔哩哔哩账号后查看收藏夹/,
+  );
+  assert.equal(anon.calls.length, 0, '未登录不发请求');
+
+  const expired = createPlugin(baseHandler(), {
+    cookies: { SESSDATA: 'bad-sess', buvid3: 'B3TEST', b_nut: '1' },
+    buvidActivated: true,
+  });
+  await assert.rejects(
+    () => expired.plugin.dispatch('playlist.user', { uid: 10001 }),
+    /登录状态已失效.*重新登录/,
+  );
+
+  let listUrl = null;
+  let listCookie = '';
+  const ctx = createPlugin(baseHandler({
+    '/x/v3/fav/folder/created/list-all': async ({ url, cookie }) => {
+      listUrl = url;
+      listCookie = cookie;
+      return jsonResponse({
+        code: 0,
+        data: {
+          count: 3,
+          list: [
+            { id: 2002, fid: 20, mid: 10001, attr: 2, title: '音乐收藏', cover: '//i1.hdslb.com/cover2.jpg', media_count: 4 },
+            { id: 2001, fid: 20, mid: 10001, attr: 0, title: '默认收藏夹', cover: 'http://i1.hdslb.com/cover1.jpg', media_count: 7, upper: { mid: 10001, name: '测试用户' } },
+            { id: 2003, fid: 20, mid: 10001, attr: 2, title: '游戏收藏', media_count: 0 },
+          ],
+        },
+      });
+    },
+  }), loggedInState());
+  const list = await ctx.plugin.dispatch('playlist.user', { uid: 10001, limit: 100, offset: 0 });
+  assert.equal(listUrl.searchParams.get('up_mid'), '10001');
+  assert.match(listCookie, /SESSDATA=good-sess/);
+  assert.deepEqual(list.map((p) => p.id), [2001, 2002, 2003], '默认收藏夹置顶且不丢其他收藏夹');
+  assert.deepEqual(list[0], {
+    id: 2001,
+    name: '默认收藏夹',
+    coverUrl: 'https://i1.hdslb.com/cover1.jpg',
+    trackCount: 7,
+    creatorName: '测试用户',
+    subscribed: true,
+    kind: 'collected',
+  });
+  assert.equal(list[1].coverUrl, 'https://i1.hdslb.com/cover2.jpg');
+  assert.equal(list[1].creatorName, '测试用户');
+  assert.equal(list[2].trackCount, 0);
+  assert.equal(list[2].creatorName, '测试用户');
+
+  const sliced = await ctx.plugin.dispatch('playlist.user', { uid: 10001, limit: 1, offset: 1 });
+  assert.deepEqual(sliced.map((p) => p.id), [2002]);
+
+  const expiredAtList = createPlugin(baseHandler({
+    '/x/v3/fav/folder/created/list-all': async () => jsonResponse({ code: -101, message: '账号未登录' }),
+  }), loggedInState());
+  await assert.rejects(
+    () => expiredAtList.plugin.dispatch('playlist.user', { uid: 10001 }),
+    /登录状态已失效/,
+  );
+
+  const malformed = createPlugin(baseHandler({
+    '/x/v3/fav/folder/created/list-all': async () => jsonResponse({ code: 0, data: {} }),
+  }), loggedInState());
+  await assert.rejects(
+    () => malformed.plugin.dispatch('playlist.user', { uid: 10001 }),
+    /收藏夹列表结构异常/,
+  );
+
+  const failed = createPlugin(baseHandler({
+    '/x/v3/fav/folder/created/list-all': async () => jsonResponse({ code: -500, message: '服务异常' }),
+  }), loggedInState());
+  await assert.rejects(
+    () => failed.plugin.dispatch('playlist.user', { uid: 10001 }),
+    /获取收藏夹列表失败.*服务异常/,
+  );
+});
+
+test('playlist.get 与 playlist.tracks：读取收藏夹完整曲目、真实总数并保留非音乐分区视频', async () => {
+  const pageCalls = [];
+  const info = favoriteInfoPayload(3);
+  const media1 = favoriteMediaPayload({
+    id: 1001, bvid: 'BV1fav1001', title: '音乐视频',
+    ugc: { first_cid: 2002 }, tid: 3, tname: '音乐',
+  });
+  const media2 = favoriteMediaPayload({
+    id: 1002, bvid: 'BV1fav1002', title: '游戏区收藏视频',
+    ugc: { first_cid: 3003 }, tid: 4, tname: '游戏', tid_v2: 17,
+  });
+  const media3 = favoriteMediaPayload({
+    id: 1003, bvid: 'BV1fav1003', title: '生活区收藏视频',
+    ugc: { first_cid: 4004 }, tid: 21, tname: '生活',
+  });
+  const ctx = createPlugin(baseHandler({
+    '/x/v3/fav/resource/list': async ({ url }) => {
+      const pn = Number(url.searchParams.get('pn'));
+      pageCalls.push({
+        pn: pn,
+        ps: Number(url.searchParams.get('ps')),
+        mediaId: url.searchParams.get('media_id'),
+      });
+      if (pn === 1) return jsonResponse({ code: 0, data: { info, medias: [media1, media2], has_more: true } });
+      if (pn === 2) return jsonResponse({ code: 0, data: { info, medias: [media3], has_more: false } });
+      return jsonResponse({ code: 0, data: { info, medias: [], has_more: false } });
+    },
+  }));
+  const detail = await ctx.plugin.dispatch('playlist.get', { id: 4898674543 });
+  assert.equal(detail.info.id, 4898674543);
+  assert.equal(detail.info.name, '默认收藏夹');
+  assert.equal(detail.info.coverUrl, 'https://i1.hdslb.com/fav.jpg');
+  assert.equal(detail.info.creatorName, '测试用户');
+  assert.equal(detail.info.trackCount, 3);
+  assert.equal(detail.info.kind, 'collected');
+  assert.equal(detail.info.subscribed, true);
+  assert.equal(detail.total, 3);
+  assert.equal(detail.hasMore, false);
+  assert.deepEqual(detail.tracks.map((t) => t.id), [1001, 1002, 1003]);
+  assert.ok(detail.tracks.some((t) => t.id === 1002), '非音乐分区收藏视频不能过滤');
+  const first = detail.tracks[0];
+  assert.equal(first.aid, 1001);
+  assert.equal(first.bvid, 'BV1fav1001');
+  assert.equal(first.cid, 2002);
+  assert.equal(first.mvId, 1001);
+  assert.equal(first.coverUrl, 'https://i1.hdslb.com/cover.jpg');
+  assert.equal(first.durationMs, 200000);
+  assert.equal(first.artists[0].id, 9);
+  assert.equal(first.artists[0].name, '音乐UP');
+  assert.equal(first.albumName, 'B站视频 BV1fav1001');
+  assert.deepEqual(pageCalls.slice(0, 2).map((c) => c.pn), [1, 2]);
+  assert.ok(pageCalls.every((c) => c.mediaId === '4898674543' && c.ps === 20));
+
+  const page = await ctx.plugin.dispatch('playlist.get', { id: 4898674543, offset: 1, limit: 1 });
+  assert.deepEqual(page.tracks.map((t) => t.id), [1002]);
+  assert.equal(page.total, 3);
+  assert.equal(page.hasMore, true);
+  assert.equal(page.info.trackCount, 3, '分页返回仍保留接口真实总数');
+
+  const tracksPage = await ctx.plugin.dispatch('playlist.tracks', { pid: 4898674543, offset: 0, limit: 1 });
+  assert.deepEqual(tracksPage.items.map((t) => t.id), [1001]);
+  assert.equal(tracksPage.total, 3);
+  assert.equal(tracksPage.hasMore, true);
+  const tracksNext = await ctx.plugin.dispatch('playlist.tracks', { id: 4898674543, pn: 2, ps: 2 });
+  assert.deepEqual(tracksNext.items.map((t) => t.id), [1003]);
+  assert.equal(tracksNext.total, 3);
+  assert.equal(tracksNext.hasMore, false);
+});
+
+test('收藏夹曲目进入播放链路：stream.resolve 直接使用 bvid / aid / cid 映射', async () => {
+  const playUrls = [];
+  const viewCalls = [];
+  const info = favoriteInfoPayload(1);
+  const media = favoriteMediaPayload({
+    id: 9001, bvid: 'BVFAV9001', title: '收藏夹播放视频',
+    ugc: { first_cid: 7777 },
+  });
+  const ctx = createPlugin(baseHandler({
+    '/x/v3/fav/resource/list': async () => jsonResponse({
+      code: 0, data: { info, medias: [media], has_more: false },
+    }),
+    '/x/web-interface/view': async () => {
+      viewCalls.push('view');
+      return jsonResponse({ code: 0, data: viewPayload() });
+    },
+    '/x/player/playurl': async ({ url }) => {
+      playUrls.push(url);
+      return jsonResponse({
+        code: 0,
+        data: {
+          dash: {
+            audio: [{
+              id: 30280,
+              bandwidth: 192000,
+              baseUrl: 'https://upos-sz-mirrorcos.bilivideo.com/fav.m4s',
+            }],
+          },
+        },
+      });
+    },
+  }));
+  const detail = await ctx.plugin.dispatch('playlist.get', { id: 4898674543 });
+  assert.equal(detail.tracks[0].id, 9001);
+  assert.equal(detail.tracks[0].aid, 9001);
+  assert.equal(detail.tracks[0].bvid, 'BVFAV9001');
+  assert.equal(detail.tracks[0].cid, 7777);
+  const stream = await ctx.plugin.dispatch('stream.resolve', { ids: [9001], br: 320000 });
+  assert.ok(stream['9001'].url.includes('bilivideo.com'));
+  assert.equal(playUrls.length, 1);
+  assert.equal(playUrls[0].searchParams.get('bvid'), 'BVFAV9001');
+  assert.equal(playUrls[0].searchParams.get('cid'), '7777');
+  assert.equal(viewCalls.length, 0, '收藏夹映射已提供 bvid / aid / cid，不再重复请求 view');
+});
+
+test('收藏夹失效与缺少映射的条目保留可读说明，不伪造曲目或空成功', async () => {
+  const valid = favoriteMediaPayload({
+    id: 1001, bvid: 'BV1fav1001', ugc: { first_cid: 2002 },
+  });
+  const gone = { id: 0, type: 2, title: '已失效视频', cover: '', duration: 0, upper: {}, ugc: {} };
+  let mode = 'mixed';
+  const ctx = createPlugin(baseHandler({
+    '/x/v3/fav/resource/list': async () => {
+      if (mode === 'mixed') {
+        return jsonResponse({
+          code: 0,
+          data: { info: favoriteInfoPayload(2), medias: [valid, gone], has_more: false },
+        });
+      }
+      return jsonResponse({
+        code: 0,
+        data: { info: favoriteInfoPayload(1), medias: [gone], has_more: false },
+      });
+    },
+  }));
+  const mixed = await ctx.plugin.dispatch('playlist.get', { id: 4898674543 });
+  assert.deepEqual(mixed.tracks.map((t) => t.id), [1001]);
+  assert.equal(mixed.unavailable.length, 1);
+  assert.equal(mixed.unavailable[0].title, '已失效视频');
+  assert.match(mixed.unavailable[0].reason, /已失效|无法获取视频 ID/);
+  assert.match(mixed.message, /失效|不可见/);
+
+  mode = 'allGone';
+  const allGone = await ctx.plugin.dispatch('playlist.get', { id: 4898674543 });
+  assert.deepEqual(allGone.tracks, []);
+  assert.equal(allGone.unavailable.length, 1);
+  assert.match(allGone.message, /均已失效或不可见|无法生成可播放曲目/);
+
+  const partialCtx = createPlugin(baseHandler({
+    '/x/v3/fav/resource/list': async () => jsonResponse({
+      code: 0,
+      data: {
+        info: favoriteInfoPayload(1),
+        medias: [favoriteMediaPayload({ id: 1004, title: '缺少映射的视频', bvid: '', ugc: {} })],
+        has_more: false,
+      },
+    }),
+  }));
+  const partial = await partialCtx.plugin.dispatch('playlist.get', { id: 4898674543 });
+  assert.equal(partial.tracks.length, 1);
+  assert.equal(partial.tracks[0].id, 1004);
+  assert.equal(partial.tracks[0].unavailable, true);
+  assert.match(partial.tracks[0].unavailableReason, /缺少 bvid.*缺少可用 cid/);
+  assert.match(partial.message, /缺少 bvid/);
+});
+
+test('playlist.get 错误映射：私密、已删除、无权限与 Cookie 失效均抛明确原因', async () => {
+  const info = favoriteInfoPayload(1);
+  const ctx = createPlugin(baseHandler({
+    '/x/v3/fav/resource/list': async ({ url }) => {
+      const id = url.searchParams.get('media_id');
+      if (id === '40301') return jsonResponse({ code: -403, message: '访问权限不足' });
+      if (id === '40401') return jsonResponse({ code: -404, message: '啥都木有' });
+      if (id === '40402') return jsonResponse({ code: 11010, message: '啥都木有' });
+      if (id === '10101') return jsonResponse({ code: -101, message: '账号未登录' });
+      if (id === '50001') return jsonResponse({ code: 0, data: {} });
+      if (id === '50002') {
+        return jsonResponse({
+          code: 0,
+          data: { info: Object.assign({}, info, { media_count: 5 }), medias: null, has_more: false },
+        });
+      }
+      if (id === '50003') {
+        return jsonResponse({
+          code: 0,
+          data: { info: Object.assign({}, info, { media_count: 0 }), medias: [], has_more: false },
+        });
+      }
+      throw new Error('unexpected media_id ' + id);
+    },
+  }), loggedInState());
+  await assert.rejects(
+    () => ctx.plugin.dispatch('playlist.get', { id: 40301 }),
+    /无权访问该收藏夹.*私密收藏夹.*没有查看权限/,
+  );
+  await assert.rejects(
+    () => ctx.plugin.dispatch('playlist.get', { id: 40401 }),
+    /收藏夹不存在或已删除/,
+  );
+  await assert.rejects(
+    () => ctx.plugin.dispatch('playlist.get', { id: 40402 }),
+    /收藏夹不存在或已删除/,
+  );
+  await assert.rejects(
+    () => ctx.plugin.dispatch('playlist.get', { id: 10101 }),
+    /登录状态已失效.*重新登录/,
+  );
+  assert.equal(ctx.getState().cookies.SESSDATA, undefined, 'Cookie 失效时清空登录 Cookie');
+  await assert.rejects(
+    () => ctx.plugin.dispatch('playlist.get', { id: 50001 }),
+    /收藏夹内容结构异常/,
+  );
+  await assert.rejects(
+    () => ctx.plugin.dispatch('playlist.get', { id: 50002 }),
+    /收藏夹内容结构异常/,
+  );
+  const empty = await ctx.plugin.dispatch('playlist.get', { id: 50003 });
+  assert.equal(empty.info.trackCount, 0);
+  assert.deepEqual(empty.tracks, []);
+  assert.match(empty.message, /暂无收藏内容/);
+});
+
+test('只读边界：歌单写操作明确报只读，热门与推荐歌单仍隐藏，音乐榜保留', async () => {
+  const ctx = createPlugin(baseHandler({
+    '/x/web-interface/ranking/v2': async () => jsonResponse({
+      code: 0,
+      data: { list: [viewPayload()] },
+    }),
+  }));
+  const writeCases = [
+    ['playlist.create', { name: '新歌单' }],
+    ['playlist.subscribe', { id: 1, t: 1 }],
+    ['playlist.update', { id: 1, name: '改名' }],
+    ['playlist.delete', { id: 1 }],
+    ['playlist.reorder', { pid: 1, ids: [1] }],
+    ['playlist.tracks', { pid: 1, ids: [1], add: true }],
+    ['playlist.tracks', { pid: 1, ids: [], add: false }],
+    ['like.set', { id: 1, like: true }],
+  ];
+  for (const [method, params] of writeCases) {
+    await assert.rejects(() => ctx.plugin.dispatch(method, params), /只读/, method);
+  }
+  await assert.rejects(
+    () => ctx.plugin.dispatch('comments.add', { id: 1, content: 'x' }),
+    /只读/,
+  );
+  await assert.rejects(
+    () => ctx.plugin.dispatch('comments.delete', { id: 1 }),
+    /只读/,
+  );
+  assert.deepEqual(await ctx.plugin.dispatch('playlist.hot', {}), []);
+  assert.deepEqual(await ctx.plugin.dispatch('recommend.playlists', {}), []);
+  const charts = await ctx.plugin.dispatch('charts.list', {});
+  assert.equal(charts.length, 1);
+  assert.equal(charts[0].playlist.id, 30003);
+  assert.equal(charts[0].playlist.kind, 'systemDefault');
+  const chart = await ctx.plugin.dispatch('playlist.get', { id: 30003 });
+  assert.equal(chart.info.kind, 'systemDefault');
+  assert.equal(chart.info.name, '音乐榜');
+  assert.deepEqual(chart.tracks.map((t) => t.id), [1001]);
 });
